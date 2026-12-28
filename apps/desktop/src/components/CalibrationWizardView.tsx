@@ -4,6 +4,7 @@ import {
   Activity,
   CheckCircle2,
   FileText,
+  HelpCircle,
   Lock,
   Play,
   Radio,
@@ -73,6 +74,7 @@ export function CalibrationWizardView({
   const [autoeqResult, setAutoeqResult] = useState<AutoEqResult | null>(null);
   const [transferFn, setTransferFn] = useState<TransferFunctionResult | null>(null);
   const [verifiedScore, setVerifiedScore] = useState<{ before: number; after: number } | null>(null);
+  const [showEssInfo, setShowEssInfo] = useState(false);
 
   const buildTargetCurve = (): TargetCurve => {
     switch (targetPreset) {
@@ -269,6 +271,18 @@ export function CalibrationWizardView({
           </div>
 
           <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowEssInfo((v) => !v)}
+              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                showEssInfo
+                  ? 'bg-[#38bdf8]/15 border-[#38bdf8]/45 text-[#38bdf8]'
+                  : 'bg-[#171a1f] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4]'
+              }`}
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>為何用 ESS 掃頻？</span>
+            </button>
             <select
               value={smoothing}
               onChange={(e) => void handleSmoothingChange(e.target.value as SmoothingMode)}
@@ -293,6 +307,23 @@ export function CalibrationWizardView({
             )}
           </div>
         </div>
+
+        {showEssInfo && (
+          <div className="px-3 py-2 rounded bg-[#171a1f] border border-[#38bdf8]/35 text-[11px] text-[#a0a8b4] leading-relaxed shrink-0">
+            <strong className="text-[#eceff4]">為什麼自動校正採用對數正弦掃頻（ESS）而非 Pink / White Noise？</strong>
+            <ul className="list-disc pl-4 mt-1 space-y-0.5">
+              <li>
+                <strong className="text-[#eceff4]">極高信噪比且一次測完所有指標</strong>：ESS 掃頻透過數學反捲積（Farina 方法）可在 2 秒內同時取得脈衝響應（IR）、頻響、真實相位、群延遲與 CSD 瀑布圖。
+              </li>
+              <li>
+                <strong className="text-[#eceff4]">可乾淨分離諧波失真（H2 / H3 / THD）</strong>：ESS 能把單體的非線性失真分離至主脈衝之前，讓您確認低頻補償是否觸及 DIY 單體的物理極限；隨機噪音無法分離失真。
+              </li>
+              <li>
+                <strong className="text-[#eceff4]">粉紅噪音的適用場景</strong>：適合「裝置與測試」頁快速檢查發聲／左右平衡，以及即時雙通道 RTA / 相干性（Coherence）觀察。
+              </li>
+            </ul>
+          </div>
+        )}
 
         <div className="flex-1 min-h-0">
           <MeasurementChartsCanvas

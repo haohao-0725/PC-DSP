@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### Added
+- 內嵌 3 組取自 GitHub 開源社群（`pelennor2170/NAM_models`、`tone-3000/nam-wasm`）之真實硬體真空管 `.nam` 採樣模型（EL84 真空管後級無箱體全頻、Fender Twin Reverb Clean、Tone3000 Deluxe），於 `audio/assets/nam/` 隨程式開箱即用。
+- 視覺化效果器 UI（`StudioKnob` 旋鈕與 HiDPI Canvas 視覺圖表）：Compressor 即時輸入／輸出轉移曲線與 GR 表、True-Peak 磚牆上限曲線、Linkwitz Transform 密封箱原始滾降 vs 延伸曲線與說明、NAM 真空管視覺面板（含動態燈絲亮度與社群採樣快選）、2.1 分頻曲線、延遲距離幾何圖與 FIR 脈衝波形預覽。
+- 右上角音效預設下拉選單與「音效預設管理」視窗（支援自訂名稱、輸出目標群組、起始路由範本建立、更名、複製與刪除）。
+
+### Changed
+- 資訊架構大幅簡化：首頁「主控台」直接整合「訊號路由機架」＋「點選節點開啟視覺化效果／EQ 畫布」；「裝置與路由」與「訊號產生器」整併為「裝置與測試」頁面；「PA 現場調校」收納至左側底部次要入口；移除左下角冗餘群組卡片、移除頂部重複靜音按鈕與重複 Bypass 預設檔。
+- 節點路由互動全面升級：懸停任意連線中點可一鍵 `+ 插入節點` 或 `× 斷開連線`；節點支援一鍵 `前移 / 後移` 交換順序、`解開連線`（自動維持主通路不斷音）、`自動整理版面` 與即時跟隨游標的拉線預覽。
+
+### Fixed
+- 修正 `core/src/model.rs` 與 `core/src/filter.rs` 中 struct-variant enum 漏設 `rename_all_fields = "camelCase"` 導致新增／儲存外部外掛、壓縮器等節點出現 `missing field plugin_id` 錯誤之問題，並升級 `workspace.json` schema 至 v2。
+- 修正路由節點 SVG 連線箭頭未對準埠口圓心的偏移問題（改用共用 `getPortY()` 座標與水平對齊箭頭多邊形）。
+- 修正右側「主輸出微調」滑桿刻度與 0 dB 位置不對齊的問題（改採精準分段曲線滑桿與像素級對應刻度標記）。
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

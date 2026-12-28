@@ -23,7 +23,7 @@ pub enum OutputGroup {
 
 /// Speaker system channel topology supporting desktop 2.0, 2.1, and multi-way PA.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SpeakerTopology {
     #[default]
     Stereo20,
@@ -123,7 +123,7 @@ pub enum WarningSeverity {
 
 /// Target curve presets for automated room/speaker calibration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TargetCurve {
     Flat,
     NearfieldTilt { slope_db_per_oct: f64 },
@@ -196,7 +196,7 @@ impl TargetCurve {
 
 /// Functional node kinds inside a `DspGraph` DAG (supports Serial & Parallel routing).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum NodeKind {
     Input,
     Output,
@@ -866,13 +866,13 @@ impl Profile {
                     x: 550.0,
                     y: 210.0,
                     kind: NodeKind::NamModel {
-                        model_path: None,
-                        model_name: "Built-in Triode Warmth (載入 .nam 替換)".into(),
-                        input_drive_db: 2.0,
-                        output_trim_db: -2.0,
+                        model_path: Some("builtin://EL84_Tube_PowerAmp_Feather.nam".into()),
+                        model_name: "EL84 真空管後級（實機 NAM 採樣 · Feather）".into(),
+                        input_drive_db: 0.0,
+                        output_trim_db: 0.0,
                         auto_loudness_match: true,
                         wet_dry: 1.0,
-                        oversampling: 2,
+                        oversampling: 1,
                     },
                 },
                 DspNode {
@@ -952,6 +952,97 @@ impl Profile {
             calibration_summary: None,
         }
     }
+
+    /// Create a new user-defined custom profile starting from a chosen template.
+    pub fn create_custom(
+        id: String,
+        name: String,
+        output_group: OutputGroup,
+        template: &str,
+    ) -> Self {
+        let mut p = match template {
+            "diy_speaker" => Self::factory_diy_coaxial_monitor(),
+            "headphones" => Self::factory_headphones_reference(),
+            "tube_nam" => Self::factory_parallel_tube_nam(),
+            _ => {
+                // Clean, minimal everyday chain: Input -> Preamp -> Calibration EQ -> Tone EQ -> Limiter -> Output
+                let graph = DspGraph {
+                    nodes: vec![
+                        DspNode { id: "in".into(), label: "系統輸入".into(), enabled: true, x: 40.0, y: 120.0, kind: NodeKind::Input },
+                        DspNode {
+                            id: "preamp".into(),
+                            label: "Auto-Headroom 前級".into(),
+                            enabled: true,
+                            x: 230.0,
+                            y: 120.0,
+                            kind: NodeKind::Preamp {
+                                gain_db: 0.0,
+                                auto_headroom: true,
+                                mono_sum: false,
+                                balance: 0.0,
+                                polarity_l: false,
+                                polarity_r: false,
+                            },
+                        },
+                        DspNode {
+                            id: "cal-eq".into(),
+                            label: "聲學校正 EQ".into(),
+                            enabled: true,
+                            x: 440.0,
+                            y: 120.0,
+                            kind: NodeKind::CalibrationEq { locked: false, bands: vec![] },
+                        },
+                        DspNode {
+                            id: "tone-eq".into(),
+                            label: "個人調音 EQ".into(),
+                            enabled: true,
+                            x: 650.0,
+                            y: 120.0,
+                            kind: NodeKind::ToneEq { bands: vec![] },
+                        },
+                        DspNode {
+                            id: "limiter".into(),
+                            label: "True-Peak 安全限幅".into(),
+                            enabled: true,
+                            x: 860.0,
+                            y: 120.0,
+                            kind: NodeKind::TruePeakLimiter {
+                                ceiling_dbtp: -1.0,
+                                release_ms: 80.0,
+                                lookahead_ms: 2.0,
+                            },
+                        },
+                        DspNode { id: "out".into(), label: "硬體輸出".into(), enabled: true, x: 1060.0, y: 120.0, kind: NodeKind::Output },
+                    ],
+                    edges: vec![
+                        DspEdge { id: "e1".into(), from_node: "in".into(), from_port: 0, to_node: "preamp".into(), to_port: 0, gain_db: 0.0 },
+                        DspEdge { id: "e2".into(), from_node: "preamp".into(), from_port: 0, to_node: "cal-eq".into(), to_port: 0, gain_db: 0.0 },
+                        DspEdge { id: "e3".into(), from_node: "cal-eq".into(), from_port: 0, to_node: "tone-eq".into(), to_port: 0, gain_db: 0.0 },
+                        DspEdge { id: "e4".into(), from_node: "tone-eq".into(), from_port: 0, to_node: "limiter".into(), to_port: 0, gain_db: 0.0 },
+                        DspEdge { id: "e5".into(), from_node: "limiter".into(), from_port: 0, to_node: "out".into(), to_port: 0, gain_db: 0.0 },
+                    ],
+                };
+                Self {
+                    id: id.clone(),
+                    name: name.clone(),
+                    output_group,
+                    topology: SpeakerTopology::Stereo20,
+                    graph,
+                    target_curve: TargetCurve::Flat,
+                    guardrails: PhysicalGuardrailConfig::default(),
+                    output_trim_db: 0.0,
+                    hotkey: None,
+                    notes: String::new(),
+                    calibration_summary: None,
+                }
+            }
+        };
+        p.id = id;
+        p.name = name;
+        p.output_group = output_group;
+        p.hotkey = None;
+        p
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1089,25 @@ mod tests {
         );
         let warnings = p.graph.assess_physical_warnings(&p.guardrails, 48_000.0);
         assert!(!warnings.is_empty(), "should emit advisory excursion warning for LT40");
+    }
+
+    #[test]
+    fn node_kind_struct_variants_serialize_in_camel_case() {
+        let ext = NodeKind::ExternalPlugin {
+            plugin_id: "com.test.eq".into(),
+            format: PluginFormat::Clap,
+            name: "Test EQ".into(),
+            path: "/tmp/test.clap".into(),
+            state_base64: None,
+            mix: 1.0,
+        };
+        let raw = serde_json::to_string(&ext).expect("serialize");
+        assert!(raw.contains("\"pluginId\""), "expected camelCase pluginId, got: {raw}");
+        let parsed: NodeKind = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed, ext);
+
+        let comp_json = r#"{"type":"compressor","thresholdDb":-16,"ratio":3,"attackMs":12,"releaseMs":120,"kneeDb":4,"makeupDb":0,"autoMakeup":false,"sidechainHpfHz":80,"mix":1.0}"#;
+        let comp: NodeKind = serde_json::from_str(comp_json).expect("camelCase compressor");
+        assert!(matches!(comp, NodeKind::Compressor { auto_makeup: false, .. }));
     }
 }

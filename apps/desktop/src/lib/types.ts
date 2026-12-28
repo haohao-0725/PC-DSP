@@ -462,6 +462,15 @@ export interface NamModelInfo {
   parameterCount: number;
 }
 
+export interface BundledNamModel {
+  uri: string;
+  displayName: string;
+  subtitle: string;
+  source: string;
+  architecture: string;
+  parameterCount: number;
+}
+
 export interface LoadedFirWav {
   label: string;
   sampleRateHz: number;
