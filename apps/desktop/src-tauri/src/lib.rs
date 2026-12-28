@@ -114,6 +114,11 @@ pub fn run() {
             commands::update_generator,
             commands::update_tray_preference,
             commands::get_telemetry,
+            commands::run_calibration_sweep,
+            commands::resmooth_capture,
+            commands::compute_calibration_autoeq,
+            commands::apply_and_verify_calibration,
+            commands::run_dual_fft_check,
             commands::quit_app,
         ])
         .run(tauri::generate_context!())

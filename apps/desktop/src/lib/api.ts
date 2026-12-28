@@ -1,14 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AudioInventory,
+  AutoEqConfig,
+  AutoEqResult,
   BootstrapPayload,
+  CalibrationVerifyPayload,
+  FrequencyResponse,
   GeneratorConfig,
+  MeasurementCaptureResult,
   Profile,
   ProfileCurveAnalysis,
   ProfileSwitchResponse,
   RoutingConfig,
   RoutingStatus,
+  SmoothingMode,
+  SweepCaptureRequest,
   TelemetrySnapshot,
+  TransferFunctionResult,
 } from './types';
 
 export const api = {
@@ -42,5 +50,37 @@ export const api = {
   updateTrayPreference: (minimizeToTrayOnClose: boolean) =>
     invoke<void>('update_tray_preference', { minimizeToTrayOnClose }),
   getTelemetry: () => invoke<TelemetrySnapshot>('get_telemetry'),
+  runCalibrationSweep: (
+    request: SweepCaptureRequest,
+    smoothing: SmoothingMode,
+    includeBaselineLt: boolean,
+  ) =>
+    invoke<MeasurementCaptureResult>('run_calibration_sweep', {
+      request,
+      smoothing,
+      includeBaselineLt,
+    }),
+  resmoothCapture: (rawFr: FrequencyResponse, smoothing: SmoothingMode) =>
+    invoke<FrequencyResponse>('resmooth_capture', { rawFr, smoothing }),
+  computeCalibrationAutoeq: (config: AutoEqConfig) =>
+    invoke<AutoEqResult>('compute_calibration_autoeq', { config }),
+  applyAndVerifyCalibration: (
+    autoeqConfig: AutoEqConfig,
+    verifyRequest: SweepCaptureRequest,
+    smoothing: SmoothingMode,
+  ) =>
+    invoke<CalibrationVerifyPayload>('apply_and_verify_calibration', {
+      autoeqConfig,
+      verifyRequest,
+      smoothing,
+    }),
+  runDualFftCheck: (params: {
+    useSimulatedRoom: boolean;
+    micDeviceName: string | null;
+    micChannelIndex: number;
+    outputDeviceName: string | null;
+    outputChannelStart: number;
+    applyActiveProfile: boolean;
+  }) => invoke<TransferFunctionResult>('run_dual_fft_check', params),
   quitApp: () => invoke<void>('quit_app'),
 };

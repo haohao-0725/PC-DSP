@@ -77,26 +77,20 @@ flowchart LR
 
 ---
 
-## Phase 3：全雙工聲學量測、專業圖表與自動化校正驗證閉環
+## Phase 3：全雙工聲學量測、專業圖表與自動化校正驗證閉環 ✅
 
-目標：完整取代 REW → 匯出 → AI 調整 → 匯入 APO 的繁瑣流程，實現「按下開始量測 → 自動產生 EQ → 自動二次掃頻驗證」的一站式體驗。
+詳見 [SPEC-0003](specs/SPEC-0003-measurement-charts-and-wizard.md)（`done`，`v0.3.0`）。
 
-- [ ] **全雙工同步量測管線**：
-  - 支援輸出至監聽喇叭並同步由校正麥克風錄音（優先完整測試 **Dayton EMM-6** 接於 Audient EVO 4 XLR 48V 通道與硬體迴路參考，並相容 UMIK-1 等 USB 麥克風）
-  - 內建聲學時間基準（Acoustic Timing Reference Chirp）與硬體迴路基準（Loopback Ref），精準量測 L/R 抵達時間差（0.05 ms 級）
-  - 實作防嘯叫與安全淡入保護機制，避免誤開監聽回授損壞高音單體
-- [ ] **4 步驟引導式自動校正精靈（Guided Calibration Wizard）**：
-  - Step 1：硬體選取、麥克風 `.cal` 校正檔載入、單體類型與安全護欄預設（近場 DIY 密封箱 / 低音反射箱 / 2.1 系統）
-  - Step 2：粉紅噪音電平校準（建議 75–80 dB SPL 舒適量測電平）→ L / R 單點或 3–5 點空間平均 ESS 掃頻
-  - Step 3：選擇或微調目標曲線（Flat / Nearfield Tilt / Harman / B&K / 自訂控制點）→ 一鍵計算 AutoEQ（可選全頻段或僅低頻 < 300 Hz 模式、L/R 獨立或聯動）
-  - Step 4：**自動二次掃頻驗證（Verification Re-Sweep）**，直接於主畫面對比 `校正前（虛線）` vs `校正後（實線）` vs `目標曲線` 與量化誤差評分卡
-- [ ] **專業聲學分析儀表板（HiDPI Canvas）**：
-  - 頻率響應（Magnitude，支援可切換平滑度）
-  - 相位響應（Wrapped / Unwrapped / Minimum Phase / Excess Phase）與群延遲（Group Delay）
-  - 脈衝響應（Impulse Response，支援 ms / 距離 cm 刻度與早期反射標記）
-  - **CSD 瀑布圖（Waterfall）** 與 **聲譜衰減圖（Spectrogram）**
-  - **諧波失真圖（THD / H2 / H3）**（檢驗 DIY 單體與箱體共振失真）
-  - 獨立 **訊號產生器面板**（White / Pink / Sine / Sweep / Polarity，可手動找箱體或桌面共振頻率）
+- [x] **全雙工同步量測管線**：
+  - 支援輸出至監聽喇叭並同步由校正麥克風錄音（支援 **Dayton EMM-6** 接於 Audient EVO 4 XLR 48V 通道與 UMIK-1，另提供確定性 DIY 密封箱模擬模式）
+  - 內建多點空間平均（1 / 3 / 5 點）、防削波與安全淡入保護
+- [x] **4 步驟引導式自動校正精靈（Guided Calibration Wizard）**：
+  - Step 1：硬體選取、Dayton EMM-6 `.txt`/`.cal` 校準檔載入
+  - Step 2：ESS 對數掃頻與空間平均擷取、雙通道轉移函數與相干性擷取
+  - Step 3：目標曲線（Flat / Nearfield Tilt / Harman / B&K）＋可解鎖物理護欄 AutoEQ（PEQ + 選用 FIR）
+  - Step 4：**自動二次掃頻驗證（Verification Re-Sweep）**，於主畫面疊圖對比 `校正前（點線）` vs `校正後（實線）` vs `目標曲線（虛線）` 與量化 RMSE / THD 評分卡
+- [x] **專業聲學分析儀表板（HiDPI Canvas）**：
+  - 頻率響應（支援 6 種平滑度即時切換）、相位與群延遲、脈衝響應（ms + cm 距離尺標）、2.5D CSD 瀑布圖、聲譜衰減熱圖、諧波失真圖（THD / H2 / H3）與獨立訊號產生器面板
 
 **Phase 3 驗收標準**：以實體校正麥克風對 DIY 同軸監聽喇叭完成完整「掃頻 → 自動 EQ → 二次驗證」流程，並能於同一介面檢視前後頻響、相位與瀑布圖改善。
 

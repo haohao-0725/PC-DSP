@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dsp;
 pub mod error;
 pub mod generator;
+pub mod measurement;
 pub mod meter;
 pub mod offline;
 pub mod routing;
