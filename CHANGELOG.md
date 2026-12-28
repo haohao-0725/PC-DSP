@@ -2,6 +2,12 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
+## [1.1.3] - 2026-12-29
+
+### Fixed
+- **修復 macOS 系統輸出切換為 `PC-DSP Audio` 時 MacBook 內建喇叭無法顯示於輸出清單之問題**：升級 `cpal` 由 `0.15` 至 `0.16`（修正 `RustAudio/cpal#814` CoreAudio 內建喇叭非系統預設時被濾除之 Bug），並於 [devices.rs](audio/src/devices.rs) 與 [routing.rs](audio/src/routing.rs) 加入 `host.devices()` 列舉備援。
+- **優化輸出選單防迴授呈現**：不再隱藏其他裝置，僅停用與目前輸入完全相同的虛擬裝置並清楚標註原因。
+
 ## [1.1.2] - 2026-12-28
 
 ### Fixed

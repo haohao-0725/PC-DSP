@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 license = "MIT"
 
@@ -24,7 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 rustfft = "6.4"
 realfft = "3.5"
-cpal = "0.15"
+cpal = "0.16"
 ringbuf = "0.4"
 ebur128 = "0.1"
 hound = "3.5"

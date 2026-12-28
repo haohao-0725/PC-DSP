@@ -848,14 +848,19 @@ export default function App() {
                       className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
                     >
                       <option value="">系統預設實體輸出裝置（自動略過虛擬裝置防迴授）</option>
-                      {inventory?.outputs
-                        .filter((d) => inventory.hostName !== 'CoreAudio' || !d.isVirtualHint)
-                        .map((d) => (
-                          <option key={d.id} value={d.name}>
+                      {inventory?.outputs.map((d) => {
+                        const isSameAsInput =
+                          Boolean(routingDraft.inputDeviceName) &&
+                          d.name === routingDraft.inputDeviceName &&
+                          d.isVirtualHint;
+                        return (
+                          <option key={d.id} value={d.name} disabled={isSameAsInput}>
+                            {d.isVirtualHint ? '[虛擬] ' : ''}
                             {d.name} ({d.maxChannels} ch @ {(d.defaultSampleRateHz / 1000).toFixed(1)}
-                            kHz)
+                            kHz){isSameAsInput ? ' — 目前為輸入來源（停用以防迴授）' : ''}
                           </option>
-                        ))}
+                        );
+                      })}
                     </select>
                   </label>
 

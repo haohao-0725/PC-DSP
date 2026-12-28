@@ -340,8 +340,16 @@ impl LiveRoutingEngine {
                 let out_device = match &host_cfg.output_device_name {
                     Some(name) if !name.is_empty() => host
                         .output_devices()
-                        .map_err(|e| AudioError::Device(e.to_string()))?
-                        .find(|d| d.name().ok().as_deref() == Some(name.as_str()))
+                        .ok()
+                        .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name.as_str())))
+                        .or_else(|| {
+                            host.devices().ok().and_then(|mut it| {
+                                it.find(|d| {
+                                    d.name().ok().as_deref() == Some(name.as_str())
+                                        && d.default_output_config().is_ok()
+                                })
+                            })
+                        })
                         .ok_or_else(|| AudioError::Device(format!("找不到指定的輸出裝置：{name}")))?,
                     _ => {
                         // Avoid routing default output back into a virtual loopback device (e.g. PC-DSP Audio / BlackHole)
@@ -360,6 +368,17 @@ impl LiveRoutingEngine {
                                             .ok()
                                             .map(|n| !is_likely_virtual_device(&n))
                                             .unwrap_or(false)
+                                    })
+                                })
+                                .or_else(|| {
+                                    host.devices().ok().and_then(|mut iter| {
+                                        iter.find(|d| {
+                                            d.default_output_config().is_ok()
+                                                && d.name()
+                                                    .ok()
+                                                    .map(|n| !is_likely_virtual_device(&n))
+                                                    .unwrap_or(false)
+                                        })
                                     })
                                 })
                                 .or(def)
