@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     asrc::AdaptiveAsrcStereo,
-    devices::host_display_name,
+    devices::{host_display_name, is_likely_virtual_device},
     dsp::{CompiledDspGraph, DualSlotDspEngine},
     generator::{GeneratorConfig, SignalGenerator},
     meter::{NodeTelemetry, TelemetryMeter, TelemetrySnapshot},
@@ -38,10 +38,33 @@ pub struct RoutingConfig {
     pub switch_guard: SwitchVolumeGuardConfig,
 }
 
+/// Enable CPU hardware Flush-To-Zero / Denormals-Are-Zero (FTZ/DAZ) on the audio callback thread
+/// so silent tails in IIR filters / DC blockers / NAM never trigger 100x subnormal float slowdowns.
+#[inline]
+fn enable_audio_thread_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut mxcsr: u32 = 0;
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+        // Bit 15 = FTZ (Flush-To-Zero), Bit 6 = DAZ (Denormals-Are-Zero)
+        mxcsr |= 0x8040;
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut fpcr: u64;
+        core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
+        // Bit 24 = FZ (Flush-to-Zero on AArch64 / Apple Silicon)
+        fpcr |= 1 << 24;
+        core::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nomem, nostack));
+    }
+}
+
 /// Elevate the real-time audio callback thread to OS Time-Critical priority so background
 /// 100% CPU workloads cannot preempt our DSP audio stream.
 #[cfg(target_os = "windows")]
 fn boost_audio_thread_priority() {
+    enable_audio_thread_ftz_daz();
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThread() -> isize;
@@ -55,6 +78,7 @@ fn boost_audio_thread_priority() {
 
 #[cfg(target_os = "macos")]
 fn boost_audio_thread_priority() {
+    enable_audio_thread_ftz_daz();
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     }
@@ -65,7 +89,9 @@ fn boost_audio_thread_priority() {
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn boost_audio_thread_priority() {}
+fn boost_audio_thread_priority() {
+    enable_audio_thread_ftz_daz();
+}
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -317,9 +343,35 @@ impl LiveRoutingEngine {
                         .map_err(|e| AudioError::Device(e.to_string()))?
                         .find(|d| d.name().ok().as_deref() == Some(name.as_str()))
                         .ok_or_else(|| AudioError::Device(format!("找不到指定的輸出裝置：{name}")))?,
-                    _ => host
-                        .default_output_device()
-                        .ok_or_else(|| AudioError::Device("系統沒有可用的音訊輸出裝置".to_string()))?,
+                    _ => {
+                        // Avoid routing default output back into a virtual loopback device (e.g. PC-DSP Audio / BlackHole)
+                        let def = host.default_output_device();
+                        let def_is_virtual = def
+                            .as_ref()
+                            .and_then(|d| d.name().ok())
+                            .map(|n| is_likely_virtual_device(&n))
+                            .unwrap_or(false);
+                        if def_is_virtual {
+                            host.output_devices()
+                                .ok()
+                                .and_then(|mut iter| {
+                                    iter.find(|d| {
+                                        d.name()
+                                            .ok()
+                                            .map(|n| !is_likely_virtual_device(&n))
+                                            .unwrap_or(false)
+                                    })
+                                })
+                                .or(def)
+                                .ok_or_else(|| {
+                                    AudioError::Device("系統沒有可用的實體音訊輸出裝置".to_string())
+                                })?
+                        } else {
+                            def.ok_or_else(|| {
+                                AudioError::Device("系統沒有可用的音訊輸出裝置".to_string())
+                            })?
+                        }
+                    }
                 };
 
                 let out_name = out_device.name().unwrap_or_else(|_| "Unknown Output".to_string());
@@ -332,7 +384,8 @@ impl LiveRoutingEngine {
                     .output_channel_start
                     .min(out_channels.saturating_sub(1));
 
-                let in_rb = HeapRb::<f32>::new(65536);
+                // Store atomic stereo pairs `(l, r)` so L/R channels can NEVER slip out of sync under overflow!
+                let in_rb = HeapRb::<(f32, f32)>::new(32768);
                 let (mut in_prod, mut in_cons) = in_rb.split();
 
                 let (in_stream, in_name, in_sr, has_input) =
@@ -380,8 +433,7 @@ impl LiveRoutingEngine {
                                     for frame in data.chunks(ch.max(1)) {
                                         let l = frame.get(ch_start).copied().unwrap_or(0.0);
                                         let r = frame.get(ch_start + 1).copied().unwrap_or(l);
-                                        let _ = in_prod.try_push(l);
-                                        let _ = in_prod.try_push(r);
+                                        let _ = in_prod.try_push((l, r));
                                     }
                                 },
                                 err_fn,
@@ -402,8 +454,7 @@ impl LiveRoutingEngine {
                                             .copied()
                                             .map(|v| v as f32 * inv)
                                             .unwrap_or(l);
-                                        let _ = in_prod.try_push(l);
-                                        let _ = in_prod.try_push(r);
+                                        let _ = in_prod.try_push((l, r));
                                     }
                                 },
                                 err_fn,
@@ -536,10 +587,11 @@ impl LiveRoutingEngine {
 
                             let frames = (data.len() / out_channels.max(1)).min(max_block);
                             if has_input {
-                                let avail_pairs = (in_cons.occupied_len() / 2).min(cb_raw_in_l.len());
+                                let avail_pairs = in_cons.occupied_len().min(cb_raw_in_l.len());
                                 for i in 0..avail_pairs {
-                                    cb_raw_in_l[i] = in_cons.try_pop().unwrap_or(0.0) as f64;
-                                    cb_raw_in_r[i] = in_cons.try_pop().unwrap_or(0.0) as f64;
+                                    let (l, r) = in_cons.try_pop().unwrap_or((0.0, 0.0));
+                                    cb_raw_in_l[i] = l as f64;
+                                    cb_raw_in_r[i] = r as f64;
                                 }
                                 if use_asrc {
                                     asrc.push_input(&cb_raw_in_l[..avail_pairs], &cb_raw_in_r[..avail_pairs]);

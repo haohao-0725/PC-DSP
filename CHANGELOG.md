@@ -2,6 +2,17 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- **macOS 麥克風／虛擬音訊輸入權限修復**：補齊 `apps/desktop/src-tauri/Info.plist`（`NSMicrophoneUsageDescription`）與 `Entitlements.plist`（`com.apple.security.device.audio-input = true`）並嵌入簽章，徹底解決先前版本在 macOS 無法跳出麥克風權限提示、「隱私權與安全性 → 麥克風」看不到 PC-DSP 以及所有輸入訊號皆被系統靜音填 0 之問題。
+- **macOS 原生驅動 `PC-DSP Audio.driver` 全面強化與實測驗證**：補齊輸入／輸出雙向獨立 `Volume` / `Mute` 控制與嚴格 `ScopeInput` / `ScopeOutput` 屬性篩選、改用 `65536` 幀環狀緩衝與 `0` SafetyOffset 零延遲迴路、單調無抖動 `GetZeroTimeStamp`，並於 macOS CI 加入真實 C 二進位迴路自測（`test_driver_macos.c`）驗證 `WriteMix → ReadInput` 音訊位元精準通過與停止後自動靜音。
+- **修正 macOS 安裝／移除腳本 Bash 3.2 語法錯誤**：`Install-PC-DSP-Audio-Driver.command` 與 `Uninstall-PC-DSP-Audio-Driver.command` 全數變數改採 `${VAR}` 花括號，並納入 macOS `/bin/bash -n` 檢查，修復 `line 22: DEST_DIR?: unbound variable`。
+- **修正開啟 NAM 時訊號產生器切換至 ESS 瞬間爆效能與持續斷音 Bug**：將即時訊號產生器的 `LogSweep` 改為零配置、零 FFT 之 `O(1)` 逐樣本即時合成；為 ASRC 加上過載暴衝單次歸位保護；將輸入環狀緩衝升級為立體聲 `(f32, f32)` 原子對；並於音訊回呼執行緒啟用硬體 FTZ/DAZ 防 Denormal 與 NAM DC Blocker 零值截斷。
+
+### Added
+- **macOS 虛擬輸入自動橋接介面**：macOS 偵測到 `PC-DSP Audio`（或 `BlackHole 2ch`）時自動綁定為輸入來源並簡化「裝置與測試」顯示（保留手動改選入口），同時於實體輸出清單自動排除虛擬裝置防範誤選迴授。
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

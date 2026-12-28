@@ -1048,10 +1048,16 @@ impl NamStereoProcessor {
                         0.5 * (self.tile_out_l[2 * i] + self.tile_out_l[2 * i + 1]) as f64 * trim;
                     let wr_raw =
                         0.5 * (self.tile_out_r[2 * i] + self.tile_out_r[2 * i + 1]) as f64 * trim;
-                    let wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
+                    let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
+                    if wl.abs() < 1e-25 {
+                        wl = 0.0;
+                    }
                     self.dc_x_l = wl_raw;
                     self.dc_y_l = wl;
-                    let wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
+                    let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
+                    if wr.abs() < 1e-25 {
+                        wr = 0.0;
+                    }
                     self.dc_x_r = wr_raw;
                     self.dc_y_r = wr;
                     out_l[off + i] = in_l[off + i] * d + wl * w;
@@ -1070,10 +1076,16 @@ impl NamStereoProcessor {
                 for i in 0..n {
                     let wl_raw = self.tile_out_l[i] as f64 * trim;
                     let wr_raw = self.tile_out_r[i] as f64 * trim;
-                    let wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
+                    let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
+                    if wl.abs() < 1e-25 {
+                        wl = 0.0;
+                    }
                     self.dc_x_l = wl_raw;
                     self.dc_y_l = wl;
-                    let wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
+                    let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
+                    if wr.abs() < 1e-25 {
+                        wr = 0.0;
+                    }
                     self.dc_x_r = wr_raw;
                     self.dc_y_r = wr;
                     out_l[off + i] = in_l[off + i] * d + wl * w;

@@ -99,13 +99,24 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.0"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.1"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
             exit 1
           fi
-          codesign --force --deep --sign - "$APP_SRC"
+
+          # Ensure NSMicrophoneUsageDescription is present in PC-DSP.app/Contents/Info.plist
+          PLIST="${APP_SRC}/Contents/Info.plist"
+          if ! grep -q "NSMicrophoneUsageDescription" "${PLIST}"; then
+            /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'PC-DSP 需要音訊輸入（麥克風）權限，以擷取系統虛擬音訊通道（PC-DSP Audio / BlackHole）進行即時 64-bit DSP 處理，並接收量測麥克風執行聲學自動校正。'" "${PLIST}"
+          fi
+          plutil -lint "${PLIST}"
+          grep -q "NSMicrophoneUsageDescription" "${PLIST}"
+
+          # Ad-hoc sign with explicit audio-input entitlement so macOS TCC prompts and allows CoreAudio input
+          codesign --force --deep --entitlements apps/desktop/src-tauri/Entitlements.plist --sign - "$APP_SRC"
+          codesign -d --entitlements :- "$APP_SRC" 2>&1 | grep -q "com.apple.security.device.audio-input"
 
           rm -rf dmg-stage
           mkdir -p dmg-stage
@@ -147,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.0</string>
-            <key>CFBundleVersion</key><string>1.1.0</string>
+            <key>CFBundleShortVersionString</key><string>1.1.1</string>
+            <key>CFBundleVersion</key><string>1.1.1</string>
           </dict>
           </plist>
           EOF
@@ -212,15 +223,15 @@ jobs:
              bash Install-PC-DSP-Audio-Driver.command
              ```
              亦相容開源 **BlackHole 2ch**（https://existential.audio/blackhole/ 或 `brew install blackhole-2ch`）。
-          3. **⚠️ 必開麥克風隱私權限**：請於「**系統設定 → 隱私權與安全性 → 麥克風**」勾選允許 **PC-DSP**，否則 macOS 會將 `PC-DSP Audio` / `BlackHole` 虛擬輸入靜音！詳見 [docs/macos-setup.md](https://github.com/haohao-0725/PC-DSP/blob/main/docs/macos-setup.md)。
+          3. **⚠️ 必開麥克風隱私權限**：首次啟動引擎時系統會自動彈出「PC-DSP 想要取用麥克風」視窗，請點選「**允許**」（若先前裝過舊版 `v1.1.0`，可先執行 `tccutil reset Microphone com.pcdsp.desktop` 重置快取再開啟）。詳見 [docs/macos-setup.md](https://github.com/haohao-0725/PC-DSP/blob/main/docs/macos-setup.md)。
 
           ---
 
-          ### ✨ v1.1.0 重點更新
-          - 新增 **macOS 原生免核心權限虛擬音訊驅動 `PC-DSP Audio.driver`**（Universal `arm64` + `x86_64`，含一鍵安裝／移除腳本）。
-          - 新增跨電腦 **`.pcdsp` 完整校正預設匯出／匯入**（支援於「聲學量測校正」步驟 4 與「音效預設管理」一鍵備份與還原）。
-          - 內建 6 組實機硬體 `.nam` 真空管／類比前級採樣模型（Block-Planar SIMD 提速 3.5x–5.2x）＋專屬日常監聽主力預設。
-          - 修正 `並列分流`（Splitter）雙輸出埠口（青色主通路＋琥珀並列分支）、左下角介面縮放向上展開選單，以及引擎停止時即時效能與表頭完整歸零。
+          ### ✨ v1.1.1 重大修復與優化
+          - **修復 macOS 輸入無訊號與麥克風權限**：補齊 `Info.plist`（`NSMicrophoneUsageDescription`）與 `Entitlements.plist`（`com.apple.security.device.audio-input`），讓 macOS 正常彈出權限提示並接收 `PC-DSP Audio` / `BlackHole` / `EMM-6` 音訊。
+          - **重寫並實測驗證 `PC-DSP Audio.driver`**：完整實作雙向 Input/Output 控制、65536 幀零延遲環狀迴路與單調時鐘，並於 macOS CI 通過真實 C 音訊迴路位元自測；同步修復 Bash 3.2 安裝腳本變數語法錯誤。
+          - **macOS 自動橋接 `PC-DSP Audio` 輸入**：偵測到虛擬驅動時自動綁定輸入並排除實體輸出迴授，平常免手動切換輸入通道。
+          - **修復開啟 NAM 時切換訊號產生器至 ESS 瞬間爆效能與持續斷音**：改為零記憶體配置、零 FFT 之 `O(1)` 即時 ESS 合成，並加入 ASRC 尖峰自動歸位、立體聲原子佇列與 CPU FTZ/DAZ 防 Denormal 保護。
           EOF
 
       - uses: softprops/action-gh-release@v2

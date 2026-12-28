@@ -65,14 +65,19 @@ impl AdaptiveAsrcStereo {
     }
 
     /// Push newly captured input frames into the ASRC ring buffer.
+    /// Includes one-shot overrun snap-back recovery so a transient OS spike never causes cascading xruns.
     pub fn push_input(&mut self, in_l: &[f64], in_r: &[f64]) {
         let n = in_l.len().min(in_r.len());
         let mask = self.capacity - 1;
+        let snap_target = (self.target_fill_frames.round() as usize).clamp(self.half_taps * 4, self.capacity / 2);
+
         for i in 0..n {
             if self.available >= self.capacity - 2 {
-                // Overrun protection: drop oldest frame and record xrun
-                self.read_pos = (self.read_pos + 1) & mask;
-                self.available -= 1;
+                // Transient OS stall overflow: discard stale backlog cleanly back to target fill in one shot
+                let drop_frames = self.available.saturating_sub(snap_target);
+                self.read_pos = (self.read_pos + drop_frames) & mask;
+                self.available -= drop_frames;
+                self.integral = 0.0;
                 self.xruns += 1;
             }
             self.ring_l[self.write_pos] = in_l[i];

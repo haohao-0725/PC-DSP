@@ -86,6 +86,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('studio');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [showManualMacInput, setShowManualMacInput] = useState(false);
   const [scaleMenuOpen, setScaleMenuOpen] = useState(false);
   const scaleMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -165,6 +166,31 @@ export default function App() {
     try {
       const inv = await api.listAudioDevices();
       setInventory(inv);
+      if (inv.hostName === 'CoreAudio') {
+        const autoVirtualIn =
+          inv.inputs.find((d) => d.name.toLowerCase().includes('pc-dsp')) ??
+          inv.inputs.find((d) => d.isVirtualHint) ??
+          null;
+        const firstPhysicalOut = inv.outputs.find((d) => !d.isVirtualHint) ?? null;
+        setRoutingDraft((prev) => {
+          if (!prev) return prev;
+          let nextInput = prev.inputDeviceName;
+          const inputExists = nextInput && inv.inputs.some((d) => d.name === nextInput);
+          if ((!nextInput || !inputExists) && autoVirtualIn) {
+            nextInput = autoVirtualIn.name;
+          }
+          let nextOutput = prev.outputDeviceName;
+          const outIsVirtual =
+            nextOutput && inv.outputs.some((d) => d.name === nextOutput && d.isVirtualHint);
+          if (outIsVirtual) {
+            nextOutput = firstPhysicalOut?.name ?? null;
+          }
+          if (nextInput === prev.inputDeviceName && nextOutput === prev.outputDeviceName) {
+            return prev;
+          }
+          return { ...prev, inputDeviceName: nextInput, outputDeviceName: nextOutput };
+        });
+      }
     } catch (err) {
       setStatusMessage(`無法列舉音訊裝置：${String(err)}`);
     }
@@ -732,27 +758,82 @@ export default function App() {
                 </div>
 
                 <div className="space-y-3">
-                  <label className="space-y-1 block">
-                    <span className="text-[#a0a8b4]">輸入來源（虛擬音訊 / 系統迴路）</span>
-                    <select
-                      value={routingDraft.inputDeviceName ?? ''}
-                      onChange={(e) =>
-                        setRoutingDraft({
-                          ...routingDraft,
-                          inputDeviceName: e.target.value || null,
-                        })
-                      }
-                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
-                    >
-                      <option value="">僅輸出模式（不擷取虛擬輸入，可直接用右側測試訊號）</option>
-                      {inventory?.inputs.map((d) => (
-                        <option key={d.id} value={d.name}>
-                          {d.isVirtualHint ? '[虛擬] ' : ''}
-                          {d.name} ({d.maxChannels} ch)
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {inventory?.hostName === 'CoreAudio' &&
+                  !showManualMacInput &&
+                  (inventory.inputs.find((d) => d.name.toLowerCase().includes('pc-dsp')) ??
+                    inventory.inputs.find((d) => d.isVirtualHint)) ? (
+                    <div className="bg-[#0d0f12] border border-[#34c77b]/35 rounded px-3 py-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-2 h-2 rounded-full bg-[#34c77b] shrink-0" />
+                          <span className="font-medium text-[#eceff4] truncate">
+                            已自動橋接 macOS 虛擬輸入：
+                            <span className="text-[#34c77b] ml-1">
+                              {routingDraft.inputDeviceName ??
+                                (
+                                  inventory.inputs.find((d) =>
+                                    d.name.toLowerCase().includes('pc-dsp'),
+                                  ) ?? inventory.inputs.find((d) => d.isVirtualHint)
+                                )?.name}
+                            </span>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowManualMacInput(true)}
+                          className="text-[11px] text-[#38bdf8] hover:underline shrink-0 cursor-pointer"
+                        >
+                          手動改選
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-[#a0a8b4] leading-relaxed">
+                        平常免手動選擇輸入通道：只需將 macOS「系統設定 → 聲音 → 輸出」設為{' '}
+                        <strong className="text-[#eceff4]">PC-DSP Audio</strong>，並允許「隱私權與安全性 → 麥克風」權限，再於下方選好實體喇叭／耳機即可。
+                      </p>
+                    </div>
+                  ) : (
+                    <label className="space-y-1 block">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#a0a8b4]">輸入來源（虛擬音訊 / 系統迴路）</span>
+                        {inventory?.hostName === 'CoreAudio' && showManualMacInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const autoV =
+                                inventory.inputs.find((d) =>
+                                  d.name.toLowerCase().includes('pc-dsp'),
+                                ) ?? inventory.inputs.find((d) => d.isVirtualHint);
+                              if (autoV) {
+                                setRoutingDraft({ ...routingDraft, inputDeviceName: autoV.name });
+                              }
+                              setShowManualMacInput(false);
+                            }}
+                            className="text-[11px] text-[#34c77b] hover:underline cursor-pointer"
+                          >
+                            回到 macOS 自動橋接
+                          </button>
+                        )}
+                      </div>
+                      <select
+                        value={routingDraft.inputDeviceName ?? ''}
+                        onChange={(e) =>
+                          setRoutingDraft({
+                            ...routingDraft,
+                            inputDeviceName: e.target.value || null,
+                          })
+                        }
+                        className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
+                      >
+                        <option value="">僅輸出模式（不擷取虛擬輸入，可直接用右側測試訊號）</option>
+                        {inventory?.inputs.map((d) => (
+                          <option key={d.id} value={d.name}>
+                            {d.isVirtualHint ? '[虛擬] ' : ''}
+                            {d.name} ({d.maxChannels} ch)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
 
                   <label className="space-y-1 block">
                     <span className="text-[#a0a8b4]">實體硬體輸出（斷線自動靜音鎖定）</span>
@@ -766,13 +847,15 @@ export default function App() {
                       }
                       className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
                     >
-                      <option value="">系統預設輸出裝置</option>
-                      {inventory?.outputs.map((d) => (
-                        <option key={d.id} value={d.name}>
-                          {d.name} ({d.maxChannels} ch @ {(d.defaultSampleRateHz / 1000).toFixed(1)}
-                          kHz)
-                        </option>
-                      ))}
+                      <option value="">系統預設實體輸出裝置（自動略過虛擬裝置防迴授）</option>
+                      {inventory?.outputs
+                        .filter((d) => inventory.hostName !== 'CoreAudio' || !d.isVirtualHint)
+                        .map((d) => (
+                          <option key={d.id} value={d.name}>
+                            {d.name} ({d.maxChannels} ch @ {(d.defaultSampleRateHz / 1000).toFixed(1)}
+                            kHz)
+                          </option>
+                        ))}
                     </select>
                   </label>
 
