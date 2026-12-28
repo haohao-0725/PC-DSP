@@ -12,6 +12,8 @@
 | [adr/README.md](adr/README.md) | 技術決策紀錄（Architecture Decision Records） |
 | [specs/README.md](specs/README.md) | 各階段功能規格書（Specs）與驗收條件 |
 | [research/README.md](research/README.md) | 音訊後端、ASRC、聲學演算法與 NAM 實測紀錄 |
+| [windows-setup.md](windows-setup.md) | Windows 實戰指南（Audient EVO 4、Dayton EMM-6、Virtual Cable、DAW CLAP） |
+| [macos-setup.md](macos-setup.md) | macOS 實戰指南（BlackHole 虛擬路由、CoreAudio 與 DAW CLAP 外掛） |
 | [conventions/coding.md](conventions/coding.md) | 模組邊界、單位命名、即時音訊安全規範與工具指令 |
 | [conventions/git.md](conventions/git.md) | Git 分支策略、Conventional Commits 與版本 Tag 規範 |
 | [conventions/docs.md](conventions/docs.md) | 文件撰寫規範與可信度標記（`[已驗證]` / `[推測]` / `[待確認]`） |

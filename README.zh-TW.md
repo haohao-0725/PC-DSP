@@ -2,7 +2,7 @@
 
 **跨平台（Windows / macOS）桌面聲學量測、自動音場校正與系統常駐模組化 DSP 引擎**
 
-> 目前狀態：**Phase 0 定案完成**（ADR-0001 至 ADR-0004 已全部確認，即將啟動 Phase 1 至 Phase 6 開發）。
+> 目前狀態：**v1.0.0（Phase 1–6 全數完成）** — 已完成 64-bit 核心 DSP 與聲學演算法引擎、ASRC 常駐路由、全雙工量測校正精靈、圖形化串並列節點畫布、純 Rust `.nam` 推論、CLAP / VST3 外部宿主、DAW CLAP 監聽橋接外掛與 PA 現場調校。
 
 **PC-DSP** 以 **純 Rust 64-bit 內部精準度原生音訊引擎 + Tauri 2** 打造，將過去分散在 REW、手動參數轉換、Equalizer APO 與外掛宿主之間的繁瑣流程整合成單一背景常駐軟體：
 
@@ -13,10 +13,13 @@
 
 ## 文件導覽
 
+- Windows 實戰安裝與 EVO 4 / Dayton EMM-6 指南：[docs/windows-setup.md](docs/windows-setup.md)
+- macOS 實戰安裝與 BlackHole / CoreAudio 指南：[docs/macos-setup.md](docs/macos-setup.md)
 - 產品願景：[docs/vision.md](docs/vision.md)
 - 系統架構與訊號管線：[docs/architecture.md](docs/architecture.md)
 - 分階段開發路線圖：[docs/roadmap.md](docs/roadmap.md)
 - UI 設計方向（`unslop` + `ui-ux-pro-max`）：[docs/design/ui-direction.md](docs/design/ui-direction.md)
+- 實測基準與研究紀錄：[docs/research/2026-12-28-phase1-to-phase6-benchmarks.md](docs/research/2026-12-28-phase1-to-phase6-benchmarks.md)
 - 技術決策紀錄（ADR）：[docs/adr/README.md](docs/adr/README.md)
 - 聲學與 DSP 術語表：[docs/glossary.md](docs/glossary.md)
 - 開發與 Git 規範：[AGENTS.md](AGENTS.md) · [docs/conventions/coding.md](docs/conventions/coding.md) · [docs/conventions/git.md](docs/conventions/git.md)

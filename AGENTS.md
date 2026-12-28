@@ -17,8 +17,8 @@
 
 ## 目前狀態
 
-- **階段**：Phase 0 架構與規劃已確認（ADR-0001 至 ADR-0004 皆為 `accepted`），準備撰寫 `SPEC-0001` 啟動 Phase 1 開發。
-- **技術棧**：**Rust Core（`pcdsp-core`）+ 64-bit 原生 Rust DSP／音訊引擎（`pcdsp-audio`）+ Tauri 2（`pcdsp-desktop`）+ Web 前端（React / TypeScript / Vite / Tailwind CSS）+ 選用 DAW 監聽外掛（`plugins/`）**，詳見 [ADR-0003](docs/adr/0003-tech-stack-and-dsp-engine.md) 與 [ADR-0004](docs/adr/0004-system-routing-and-daw-bridge.md)（`accepted`）。
+- **階段**：**v1.0.0（Phase 1–6 全數完成）** — 全部 6 份規格書（`SPEC-0001`–`SPEC-0006`）與 ADR（`ADR-0001`–`ADR-0004`）均已完成並通過自動化單元測試、Clippy 零警告與 Windows Release 建置驗證。
+- **技術棧**：**Rust Core（`pcdsp-core`）+ 64-bit 原生 Rust DSP／音訊引擎（`pcdsp-audio`）+ Tauri 2（`pcdsp-desktop`）+ Web 前端（React 19 / TypeScript / Vite / Tailwind CSS 4）+ DAW CLAP 監聽外掛（`plugins/pcdsp-monitor-plugin`）**，詳見 [ADR-0003](docs/adr/0003-tech-stack-and-dsp-engine.md) 與 [ADR-0004](docs/adr/0004-system-routing-and-daw-bridge.md)（`accepted`）。
 
 ## Repo 地圖
 
@@ -30,7 +30,7 @@
 | `docs/` | 所有文件：願景、路線圖、架構、規範、spec、ADR、設計方向、研究紀錄 | [docs/README.md](docs/README.md) |
 | `core/` | 純邏輯與聲學演算法引擎（`pcdsp-core`）：ESS 反捲積、FFT／相位／瀑布圖／THD、AutoEQ 最佳化、IIR/FIR 係數設計、2.0/2.1/PA 分頻模型、Profile 與 REW/APO/CAL 解析。**嚴格零 IO** | [core/README.md](core/README.md) |
 | `audio/` | 原生 64-bit 即時 DSP 與音訊引擎（`pcdsp-audio`）：無鎖模組化 DSP 機架、分區 FIR 捲積、ASRC 抗時鐘漂移重取樣、原生 `.nam` 推理、全雙工量測引擎、虛擬音訊橋接與 WASAPI / CoreAudio / Null 後端 | [audio/README.md](audio/README.md) |
-| `plugins/` | 跨 DAW 監聽橋接外掛（`pcdsp-monitor-plugin`，CLAP / VST3，共用 `pcdsp-core` 引擎，Phase 6） | [plugins/README.md](plugins/README.md) |
+| `plugins/` | 跨 DAW 監聽橋接外掛（`pcdsp-monitor-plugin`，純 Rust 原生 CLAP，共用 `pcdsp-core` + `pcdsp-audio` 64-bit 引擎） | [plugins/README.md](plugins/README.md) |
 | `apps/` | 使用者介面：`desktop`（Tauri 2 + React/TS/Tailwind + 系統匣常駐，`pcdsp-desktop`）、`cli`（離線量測與診斷工具，`pcdsp-cli`） | [apps/AGENTS.md](apps/AGENTS.md) |
 | `tools/` | 開發與聲學診斷腳本（裝置列舉、迴路延遲驗證、掃頻與 ASRC 穩定度測試） | [tools/README.md](tools/README.md) |
 | `experiments/` | 可丟棄的技術驗證 spike，不得被正式程式碼引用 | [experiments/AGENTS.md](experiments/AGENTS.md) |

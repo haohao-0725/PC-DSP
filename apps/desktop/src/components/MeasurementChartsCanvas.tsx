@@ -20,6 +20,7 @@ interface MeasurementChartsCanvasProps {
   afterCapture: MeasurementCaptureResult | null;
   autoeq: AutoEqResult | null;
   transferFn: TransferFunctionResult | null;
+  coherenceThreshold?: number;
 }
 
 const GRID_FREQS = [20, 30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
@@ -43,6 +44,7 @@ export function MeasurementChartsCanvas({
   afterCapture,
   autoeq,
   transferFn,
+  coherenceThreshold = 0.7,
 }: MeasurementChartsCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [cursorText, setCursorText] = useState<string>('');
@@ -360,9 +362,36 @@ export function MeasurementChartsCanvas({
         ctx.lineTo(padL + plotW, padT + plotH);
         ctx.closePath();
         ctx.fill();
+
+        // Draw user-selected coherence threshold line (Smaart-style confidence baseline)
+        const threshY = Math.round(padT + (1 - coherenceThreshold * 0.35) * plotH) + 0.5;
+        ctx.strokeStyle = 'rgba(234, 179, 8, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(padL, threshY);
+        ctx.lineTo(padL + plotW, threshY);
+        ctx.stroke();
+        ctx.setLineDash([]);
         ctx.restore();
 
-        drawLine(transferFn.freqsHz, transferFn.magnitudeDb, -24, 12, '#38bdf8', 2.2);
+        // Draw transfer function trace with coherence blanking (dimmed where gamma^2 < threshold)
+        for (let i = 1; i < transferFn.freqsHz.length; i++) {
+          const x0 = freqToX(transferFn.freqsHz[i - 1]);
+          const x1 = freqToX(transferFn.freqsHz[i]);
+          const m0 = Math.max(-24, Math.min(12, transferFn.magnitudeDb[i - 1]));
+          const m1 = Math.max(-24, Math.min(12, transferFn.magnitudeDb[i]));
+          const y0 = padT + (1 - (m0 + 24) / 36) * plotH;
+          const y1 = padT + (1 - (m1 + 24) / 36) * plotH;
+          const coh = Math.min(transferFn.coherence[i - 1], transferFn.coherence[i]);
+          ctx.strokeStyle =
+            coh >= coherenceThreshold ? '#38bdf8' : 'rgba(56, 189, 248, 0.22)';
+          ctx.lineWidth = coh >= coherenceThreshold ? 2.2 : 1.2;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+        }
       } else {
         ctx.fillStyle = '#737c8a';
         ctx.font = '12px "Noto Sans TC", sans-serif';
@@ -372,7 +401,7 @@ export function MeasurementChartsCanvas({
     }
 
     ctx.restore();
-  }, [tab, beforeCapture, afterCapture, autoeq, transferFn, activeCapture]);
+  }, [tab, beforeCapture, afterCapture, autoeq, transferFn, activeCapture, coherenceThreshold]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();

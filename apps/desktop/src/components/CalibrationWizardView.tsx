@@ -307,7 +307,7 @@ export function CalibrationWizardView({
 
       {busy && (
         <div className="px-3 py-1.5 rounded bg-[#38bdf8]/12 border border-[#38bdf8]/40 text-xs text-[#38bdf8] flex items-center gap-2">
-          <Activity className="w-3.5 h-3.5 animate-pulse" />
+          <Activity className="w-3.5 h-3.5 shrink-0" />
           <span>{busy}</span>
         </div>
       )}

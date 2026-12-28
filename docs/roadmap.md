@@ -2,7 +2,7 @@
 
 本文件規劃 **PC-DSP** 從 Phase 0 到 Phase 6 的完整製作進度與交付項目。每個 Phase 都設計為**可獨立編譯、可自動化測試、可實際聽感或實機驗證**的里程碑。
 
-> 目前狀態：**Phase 0 完成並定案** — ADR-0001 至 ADR-0004 皆已 `accepted`，準備建立 `SPEC-0001` 啟動 Phase 1 至 Phase 6 完整開發。
+> 目前狀態：**v1.0.0（Phase 0–6 全部完成）** — 核心 64-bit DSP 引擎、常駐 ASRC 系統路由、全雙工聲學量測與自動校正閉環、純 Rust `.nam` / FIR / 互動式串並列節點圖、外部 CLAP / VST3 宿主、DAW CLAP 監聽橋接外掛與 PA 現場調校皆已完成並通過自動化測試與 Release 建置驗證。
 
 ```mermaid
 flowchart LR
@@ -16,7 +16,7 @@ flowchart LR
 
 ---
 
-## Phase 0：專案初始化與架構規劃（目前階段）
+## Phase 0：專案初始化與架構規劃 ✅
 
 目標：確立資料夾架構、開發規範、UI/UX 設計系統與完整階段規劃，與使用者對齊需求邊界。
 
@@ -128,17 +128,19 @@ flowchart LR
 
 ---
 
-## Phase 6：DAW 監聽橋接外掛（ASIO 支援）、PA 現場量測擴充與雙平台發佈
+## Phase 6：DAW 監聽橋接外掛（ASIO 支援）、PA 現場量測擴充與雙平台發佈 ✅
+
+詳見 [SPEC-0006](specs/SPEC-0006-daw-monitor-plugin-pa-and-release.md)（`done`，`v1.0.0`）與 [實測研究紀錄](research/2026-12-28-phase1-to-phase6-benchmarks.md)。
 
 目標：解決專業 ASIO DAW 無縫掛載問題，並將聲學量測能力延伸至現場 PA 系統調校，完成正式雙平台打包發佈。
 
-- [ ] **DAW 監聽橋接外掛（`plugins/pcdsp-monitor-plugin`）**：
-  - 以純 Rust（`nih-plug`）編譯為 CLAP / VST3 外掛，掛載於 DAW Master / Control Room 匯流排
-  - 透過本機 IPC 自動與桌面端同步目前 Profile，並於偵測到 DAW 離線算圖（Offline Render）時自動 Bypass 或發出警示
-- [ ] **PA 現場系統擴充模式**：
-  - 雙通道即時轉移函數量測（Real-Time Dual-FFT Transfer Function：Magnitude + Phase + Coherence 相干性遮罩，類似 Smaart 工作流）
-  - 支援多輸出聲道群組（Main L/R + Sub + Delay Fill）之多通道延遲與分頻矩陣
-- [ ] **跨平台正式發佈與打磨**：
-  - 完善 GitHub Actions 自動建置（Windows 64-bit `.exe` / `.msi`、macOS Universal `.dmg`）
-  - 撰寫 Windows（EVO 4 / Virtual Cable 設定指南）與 macOS（BlackHole / CoreAudio 設定指南）完整使用文件
-  - 執行完整 `unslop` + `ui-ux-pro-max` 無障礙與 CJK 排版審查，發佈 `v1.0.0`
+- [x] **DAW 監聽橋接外掛（`plugins/pcdsp-monitor-plugin`）**：
+  - 以純 Rust（原生 CLAP C-ABI `clap-sys`）編譯為 `PC-DSP Monitor.clap`，掛載於 DAW Master / Control Room 匯流排（可繞過系統層直接搭配 ASIO / CoreAudio 使用）
+  - 自動同步桌面端 `active-profile.json` 並實作 `CLAP_EXT_LATENCY` 與 `CLAP_EXT_RENDER`（偵測到 DAW `CLAP_RENDER_OFFLINE` 離線算圖時自動位元精準 Bypass）
+- [x] **PA 現場系統擴充模式**：
+  - 雙通道即時轉移函數量測（Real-Time Dual-FFT Transfer Function：Magnitude + Coherence 相干性門檻遮罩，類似 Smaart 工作流）
+  - 支援多輸出聲道群組（Main L/R + Sub + Front Fill + Delay Tower）之多通道延遲（`ms` / `cm` / `m`）、極性與分頻矩陣
+- [x] **跨平台正式發佈與打磨**：
+  - 建立 GitHub Actions 雙平台自動建置與發佈流程（[`.github/workflows/release.yml`](../.github/workflows/release.yml)，Windows x64 + macOS Universal）
+  - 撰寫 Windows（[windows-setup.md](windows-setup.md)，Audient EVO 4 / Dayton EMM-6 / Virtual Cable）與 macOS（[macos-setup.md](macos-setup.md)，BlackHole / CoreAudio）完整使用指南
+  - 完成 `unslop` + `ui-ux-pro-max` 儀器 UI 與無障礙審查，驗證 Windows Release 建置並發佈 `v1.0.0`
