@@ -51,6 +51,9 @@ export const api = {
   importFilterTxt: (filePath: string, targetLayer: 'calibration' | 'tone') =>
     invoke<Profile>('import_filter_txt', { filePath, targetLayer }),
   exportFilterTxt: (filePath: string) => invoke<string>('export_filter_txt', { filePath }),
+  exportProfilePcdsp: (filePath: string, profileId?: string) =>
+    invoke<string>('export_profile_pcdsp', { profileId: profileId ?? null, filePath }),
+  importProfilePcdsp: (filePath: string) => invoke<Profile>('import_profile_pcdsp', { filePath }),
   loadMicCalibration: (filePath: string) =>
     invoke<{ name: string; sensitivityDbAt1k: number | null; freqsHz: number[]; deviationDb: number[] }>(
       'load_mic_calibration',

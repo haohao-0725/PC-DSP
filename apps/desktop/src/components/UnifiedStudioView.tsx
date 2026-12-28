@@ -91,6 +91,11 @@ function getPortY(portIndex: number, isDual: boolean): number {
   return portIndex === 0 ? 25 : 57;
 }
 
+/** Both 2.1 Crossover and Parallel Splitter expose two dedicated right output ports (port 0 cyan, port 1 amber). */
+function isDualOutKind(kind: NodeKind): boolean {
+  return kind.type === 'crossoverSplit' || kind.type === 'splitter';
+}
+
 type AddPreset =
   | 'calEq'
   | 'toneEq'
@@ -502,7 +507,7 @@ export function UnifiedStudioView({
       edges.push(
         { id: `e-${ts}-1`, fromNode: edge.fromNode, fromPort: edge.fromPort, toNode: splitId, toPort: 0, gainDb: 0 },
         { id: `e-${ts}-2`, fromNode: splitId, fromPort: 0, toNode: mixId, toPort: 0, gainDb: 0 },
-        { id: `e-${ts}-3`, fromNode: splitId, fromPort: 0, toNode: namId, toPort: 0, gainDb: 0 },
+        { id: `e-${ts}-3`, fromNode: splitId, fromPort: 1, toNode: namId, toPort: 0, gainDb: 0 },
         { id: `e-${ts}-4`, fromNode: namId, fromPort: 0, toNode: mixId, toPort: 1, gainDb: 0 },
         { id: `e-${ts}-5`, fromNode: mixId, fromPort: 0, toNode: edge.toNode, toPort: edge.toPort, gainDb: 0 },
       );
@@ -818,7 +823,7 @@ export function UnifiedStudioView({
     if (!wiringFrom || !pointerPos) return null;
     const src = profile.graph.nodes.find((n) => n.id === wiringFrom.nodeId);
     if (!src) return null;
-    const srcDual = src.kind.type === 'crossoverSplit';
+    const srcDual = isDualOutKind(src.kind);
     const x1 = src.x + getNodeWidth(src.kind) + PORT_R;
     const y1 = src.y + getPortY(wiringFrom.port, srcDual);
     const x2 = pointerPos.x;
@@ -988,7 +993,7 @@ export function UnifiedStudioView({
                 if (!src || !dst) return null;
 
                 const srcW = getNodeWidth(src.kind);
-                const srcDual = src.kind.type === 'crossoverSplit';
+                const srcDual = isDualOutKind(src.kind);
                 const dstDual = dst.kind.type === 'mixer';
                 const x1 = src.x + srcW + PORT_R;
                 const y1 = src.y + getPortY(edge.fromPort, srcDual);
@@ -1062,7 +1067,7 @@ export function UnifiedStudioView({
               if (!isVisible) return null;
 
               const srcW = getNodeWidth(src.kind);
-              const srcDual = src.kind.type === 'crossoverSplit';
+              const srcDual = isDualOutKind(src.kind);
               const dstDual = dst.kind.type === 'mixer';
               const midX = (src.x + srcW + dst.x) / 2;
               const midY =
@@ -1151,7 +1156,7 @@ export function UnifiedStudioView({
               const isDynamics =
                 node.kind.type === 'compressor' || node.kind.type === 'truePeakLimiter';
               const isTube = node.kind.type === 'namModel';
-              const hasDualOut = node.kind.type === 'crossoverSplit';
+              const hasDualOut = isDualOutKind(node.kind);
               const hasDualIn = node.kind.type === 'mixer';
 
               return (
@@ -1345,7 +1350,11 @@ export function UnifiedStudioView({
                     <>
                       <button
                         type="button"
-                        title="輸出埠（點擊開始拉線）"
+                        title={
+                          node.kind.type === 'splitter'
+                            ? '主路徑輸出埠 (Dry / Direct)'
+                            : '輸出埠（點擊開始拉線）'
+                        }
                         onClick={() => handlePortClick(node.id, true, 0)}
                         style={{ top: getPortY(0, hasDualOut), right: -PORT_R }}
                         className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 z-10 ${
@@ -1357,10 +1366,18 @@ export function UnifiedStudioView({
                       {hasDualOut && (
                         <button
                           type="button"
-                          title="超低音低通輸出埠"
+                          title={
+                            node.kind.type === 'splitter'
+                              ? '並列分支輸出埠 (Parallel / Wet)'
+                              : '超低音低通輸出埠'
+                          }
                           onClick={() => handlePortClick(node.id, true, 1)}
                           style={{ top: getPortY(1, true), right: -PORT_R }}
-                          className="absolute -translate-y-1/2 w-3 h-3 rounded-full bg-[#0d0f12] border-2 border-[#f59e0b] cursor-pointer hover:scale-125 z-10"
+                          className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 z-10 ${
+                            wiringFrom?.nodeId === node.id && wiringFrom.port === 1
+                              ? 'bg-[#eceff4] border-[#f59e0b] scale-125'
+                              : 'bg-[#0d0f12] border-[#f59e0b]'
+                          }`}
                         />
                       )}
                     </>

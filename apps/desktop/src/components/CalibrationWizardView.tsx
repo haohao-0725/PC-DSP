@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
   CheckCircle2,
+  Download,
   FileText,
   HelpCircle,
   Lock,
@@ -225,6 +226,23 @@ export function CalibrationWizardView({
       onStatusMessage(`轉移函數量測失敗：${String(err)}`);
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleExportCalibratedPcdsp = async () => {
+    const safeName = activeProfile.name.replace(/[\\/:*?"<>|]/g, '_');
+    const dest = await save({
+      defaultPath: `${safeName}_calibrated.pcdsp`,
+      filters: [{ name: 'PC-DSP 校正預設檔', extensions: ['pcdsp'] }],
+    });
+    if (!dest) return;
+    try {
+      await api.exportProfilePcdsp(dest, activeProfile.id);
+      onStatusMessage(
+        `已匯出完整校正預設檔至 ${dest}（可在另一台 Windows / macOS 的「新增／管理預設」直接匯入套用）`,
+      );
+    } catch (err) {
+      onStatusMessage(`匯出校正預設失敗：${String(err)}`);
     }
   };
 
@@ -659,20 +677,36 @@ export function CalibrationWizardView({
               </div>
             ) : (
               <p className="text-[11px] text-[#737c8a]">
-                完成步驟 2 與 3 後，一鍵將 AutoEQ 寫入「{activeProfile.name}」並自動重掃驗證校正前後曲線與 THD 失真。
+                完成步驟 2 與 3 後，一鍵將 AutoEQ 直接寫入主控台「{activeProfile.name}」的「喇叭聲學校正 EQ」並自動重掃驗證校正前後曲線與 THD 失真。
               </p>
             )}
           </div>
 
-          <button
-            type="button"
-            disabled={!beforeCapture || busy !== null}
-            onClick={handleApplyAndVerify}
-            className="w-full py-2 rounded bg-[#34c77b] text-[#0d0f12] font-semibold hover:bg-[#2bb16c] disabled:opacity-40 flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>套用並自動二次驗證掃頻</span>
-          </button>
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              disabled={!beforeCapture || busy !== null}
+              onClick={handleApplyAndVerify}
+              className="w-full py-2 rounded bg-[#34c77b] text-[#0d0f12] font-semibold hover:bg-[#2bb16c] disabled:opacity-40 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>套用並自動二次驗證掃頻</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleExportCalibratedPcdsp()}
+              className={`w-full py-1.5 rounded text-[11px] font-medium border flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                verifiedScore
+                  ? 'bg-[#38bdf8]/15 border-[#38bdf8]/45 text-[#38bdf8] hover:bg-[#38bdf8]/25'
+                  : 'bg-[#171a1f] border-[rgba(236,239,244,0.12)] text-[#a0a8b4] hover:text-[#eceff4] hover:bg-[#20242b]'
+              }`}
+              title="匯出包含完整聲學校正 EQ、目標曲線與路由設定的 .pcdsp 檔，可在不同電腦重複套用同一對喇叭校正"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>匯出校正預設 (.pcdsp) 供其他電腦套用</span>
+            </button>
+          </div>
         </div>
       </section>
     </div>

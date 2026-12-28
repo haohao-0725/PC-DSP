@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use pcdsp_audio::routing::RoutingConfig;
-use pcdsp_core::model::Profile;
+use pcdsp_core::model::{NodeKind, Profile};
 use serde::{Deserialize, Serialize};
 
 /// Current schema version for `workspace.json` (`3` = user's signature daily monitor preset + 512f default buffer).
@@ -81,11 +81,85 @@ pub fn active_profile_sync_path() -> PathBuf {
     app_data_dir().join("active-profile.json")
 }
 
+/// Non-destructively upgrade legacy single-port Splitter edges so the parallel branch
+/// uses dedicated output port 1 (amber) while Dry keeps output port 0 (cyan).
+pub fn normalize_splitter_ports(profile: &mut Profile) -> bool {
+    let mut changed = false;
+    let splitter_ids: Vec<String> = profile
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Splitter { .. }))
+        .map(|n| n.id.clone())
+        .collect();
+
+    for split_id in splitter_ids {
+        let out_indices: Vec<usize> = profile
+            .graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.from_node == split_id)
+            .map(|(i, _)| i)
+            .collect();
+        if out_indices.len() < 2 {
+            continue;
+        }
+        let already_split = out_indices
+            .iter()
+            .any(|&i| profile.graph.edges[i].from_port == 1);
+        if already_split {
+            continue;
+        }
+
+        // Prefer moving the edge feeding a NAM or non-Mixer parallel branch onto port 1
+        let parallel_idx = out_indices
+            .iter()
+            .copied()
+            .find(|&i| {
+                let to_id = &profile.graph.edges[i].to_node;
+                profile
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|n| &n.id == to_id)
+                    .map(|n| matches!(n.kind, NodeKind::NamModel { .. }))
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                out_indices.iter().copied().find(|&i| {
+                    let to_id = &profile.graph.edges[i].to_node;
+                    profile
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|n| &n.id == to_id)
+                        .map(|n| !matches!(n.kind, NodeKind::Mixer { .. }))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(out_indices[1]);
+
+        profile.graph.edges[parallel_idx].from_port = 1;
+        changed = true;
+    }
+    changed
+}
+
 pub fn load_workspace() -> PersistedWorkspace {
     let path = workspace_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(ws) = serde_json::from_str::<PersistedWorkspace>(&raw) {
+        if let Ok(mut ws) = serde_json::from_str::<PersistedWorkspace>(&raw) {
             if ws.schema_version >= WORKSPACE_SCHEMA_VERSION && !ws.profiles.is_empty() {
+                let mut migrated = false;
+                for p in &mut ws.profiles {
+                    if normalize_splitter_ports(p) {
+                        migrated = true;
+                    }
+                }
+                if migrated {
+                    let _ = save_workspace(&ws);
+                }
                 return ws;
             }
         }

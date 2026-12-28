@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Edit3, Plus, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, Edit3, Plus, Trash2, Upload, X } from 'lucide-react';
 import type { OutputGroup, Profile } from '../lib/types';
 import { profileGroupLabel, profileIcon } from './TopHardwareBar';
 
@@ -15,6 +15,8 @@ interface ProfileManagerModalProps {
   onRename: (profileId: string, newName: string, outputGroup: OutputGroup) => Promise<void>;
   onDuplicate: (profileId: string, newName: string) => Promise<void>;
   onDelete: (profileId: string) => Promise<void>;
+  onExportPcdsp: (profileId: string, profileName: string) => Promise<void>;
+  onImportPcdsp: () => Promise<void>;
   onSelect: (profileId: string) => Promise<void>;
 }
 
@@ -26,6 +28,8 @@ export function ProfileManagerModal({
   onRename,
   onDuplicate,
   onDelete,
+  onExportPcdsp,
+  onImportPcdsp,
   onSelect,
 }: ProfileManagerModalProps) {
   const [newName, setNewName] = useState('');
@@ -163,8 +167,18 @@ export function ProfileManagerModal({
 
           {/* Existing Presets List */}
           <div className="space-y-2">
-            <div className="text-[11px] font-medium text-[#a0a8b4]">
-              已儲存的預設（共 {profiles.length} 組）
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-medium text-[#a0a8b4]">
+                已儲存的預設（共 {profiles.length} 組）· 可跨 Windows / macOS 匯出匯入 `.pcdsp`
+              </div>
+              <button
+                type="button"
+                onClick={() => void onImportPcdsp()}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[#38bdf8]/40 text-[#38bdf8] font-medium cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>匯入預設 (.pcdsp)</span>
+              </button>
             </div>
             <div className="space-y-1.5">
               {profiles.map((p) => {
@@ -250,6 +264,14 @@ export function ProfileManagerModal({
                         </button>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void onExportPcdsp(p.id, p.name)}
+                            title="匯出完整預設與校正結果 (.pcdsp) 供其他電腦使用"
+                            className="p-1.5 rounded text-[#38bdf8] hover:bg-[#38bdf8]/15 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => {

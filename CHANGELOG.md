@@ -2,21 +2,27 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
-## [Unreleased]
+## [1.1.0] - 2026-12-28
 
 ### Added
+- **macOS 原生虛擬音訊驅動（`drivers/macos-hal-driver/` → `PC-DSP Audio.driver`）**：實作免核心擴充（Zero-Kext）之 CoreAudio User-Space HAL `AudioServerPlugIn`（Universal `arm64` + `x86_64`，支援 44.1 / 48 / 96 kHz Float32 雙聲道迴路與原生系統音量／靜音控制），並隨 macOS `.dmg` 與獨立壓縮包附帶一鍵安裝／移除 `.command` 腳本。
+- **跨電腦 `.pcdsp` 完整預設與校正檔匯出／匯入**：於「音效預設管理」與「聲學量測校正」步驟 4 新增 `.pcdsp` 匯出／匯入，讓同一對喇叭在不同 Windows / macOS 電腦間一鍵共用完全一致的聲學校正 EQ 與路由拓撲。
 - 內嵌 6 組取自 GitHub 開源社群（`pelennor2170/NAM_models`、`tone-3000/nam-wasm`）之真實硬體真空管與類比前級 `.nam` 採樣模型（EL84 清澈溫潤、EL84 飽滿渾厚 MV10、EP-3 復古磁帶磁性前級、EP-3 低頻厚度補強、Fender Twin Reverb、Tone3000 Deluxe），附自動 RMS 響度對齊（`autoLoudnessMatch`）。
 - 新增專屬日常主力預設「我的桌面監聽（校正 + 可切真空管 + 低頻厚度）」，支援聲學校正後一鍵開關並列真空管與低頻厚度 EQ。
-- 新增全域 `Ctrl+Z` / `Ctrl+Y` 復原與重做堆疊、介面縮放比例（`100%`–`150%`）、校正頁「目標曲線差異比較圖說（SVG）」、節點畫布專屬原生右鍵選單，以及即時 DSP CPU 負載 / Xrun 逾時欠載診斷與 Windows `THREAD_PRIORITY_TIME_CRITICAL` 音訊執行緒提權。
+- 新增全域 `Ctrl+Z` / `Ctrl+Y` 復原與重做堆疊、介面縮放比例（`100%`–`150%`）、校正頁「目標曲線差異比較圖說（SVG）」、節點畫布專屬原生右鍵選單，以及即時 DSP CPU 負載 / Xrun 逾時欠載診斷與 Windows `THREAD_PRIORITY_TIME_CRITICAL` / macOS `QOS_CLASS_USER_INTERACTIVE` 音訊執行緒提權。
 - 將 WaveNet `.nam` 推論引擎升級為 Block-Planar SIMD 捲積＋Padé [7/6] 快速雙曲正切，實測 6 組真實模型提速 **3.5x–5.2x**（EL84 降至 `10.6% RT CPU`，13,802 參數 Standard 降至 `25–29% RT CPU`）。
 - 視覺化效果器 UI 全面放大比例（`68px StudioKnob` 與更寬敞的 Limiter / Compressor / Linkwitz / NAM 面板），節點路由新增不同形狀與專屬圖示（終端膠囊、分流／混音切角八邊形、EQ 左色條、動態／真空管頂色條）並修正拖曳距離誤判虛線問題；全面停用 WebView2 預設瀏覽器右鍵選單。
 
 ### Changed
 - 資訊架構大幅簡化：首頁「主控台」直接整合「訊號路由機架」＋「點選節點開啟視覺化效果／EQ 畫布」；「裝置與路由」與「訊號產生器」整併為「裝置與測試」頁面；「PA 現場調校」收納至左側底部次要入口；移除左下角冗餘群組卡片、移除頂部重複靜音按鈕與重複 Bypass 預設檔。
 - 節點路由互動全面升級：懸停任意連線中點可一鍵 `+ 插入節點` 或 `× 斷開連線`；節點支援一鍵 `前移 / 後移` 交換順序、`解開連線`（自動維持主通路不斷音）、`自動整理版面` 與即時跟隨游標的拉線預覽。
+- 擴充 Windows 與 macOS 設定指南，新增免費虛擬通道下載連結（VB-Cable / VoiceMeeter / Virtual Audio Cable Lite / BlackHole 2ch）以及 macOS Gatekeeper 安全性解除與麥克風權限排解。
 
 ### Fixed
-- 修正 `core/src/model.rs` 與 `core/src/filter.rs` 中 struct-variant enum 漏設 `rename_all_fields = "camelCase"` 導致新增／儲存外部外掛、壓縮器等節點出現 `missing field plugin_id` 錯誤之問題，並升級 `workspace.json` schema 至 v2。
+- 修正 `並列分流`（`Splitter`）節點右側輸出埠口重疊問題：改為獨立雙埠口設計（上方青色埠 0 主通路 Dry、下方琥珀色埠 1 並列分支 Parallel），並自動遷移既有 `workspace.json` 連線不遺失任何使用者設定。
+- 修正左下角「介面縮放」選單在螢幕底部被裁切無法選取的問題，改為向上展開之深色彈出選單。
+- 修正停止音訊引擎後，右側與診斷卡片之即時 DSP 負載、True Peak、電平表頭與 NAM 狀態未歸零的問題。
+- 修正 `core/src/model.rs` 與 `core/src/filter.rs` 中 struct-variant enum 漏設 `rename_all_fields = "camelCase"` 導致新增／儲存外部外掛、壓縮器等節點出現 `missing field plugin_id` 錯誤之問題。
 - 修正路由節點 SVG 連線箭頭未對準埠口圓心的偏移問題（改用共用 `getPortY()` 座標與水平對齊箭頭多邊形）。
 - 修正右側「主輸出微調」滑桿刻度與 0 dB 位置不對齊的問題（改採精準分段曲線滑桿與像素級對應刻度標記）。
 
