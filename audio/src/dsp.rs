@@ -15,7 +15,7 @@ use pcdsp_core::{
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex64;
 
-use crate::{nam::NamStereoProcessor, AudioError};
+use crate::{nam::NamStereoProcessor, plugin_host::ClapPluginInstance, AudioError};
 
 /// Stereo 64-bit biquad processor (zero heap allocation during processing).
 #[derive(Debug, Clone)]
@@ -570,6 +570,7 @@ enum RuntimeProcessor {
     Compressor(StudioCompressor),
     TriodeFallback(BuiltinTriodeStage),
     NamNeural(Box<NamStereoProcessor>),
+    ClapExternal(Box<ClapPluginInstance>),
     TruePeakLimiter(TruePeakLimiter),
     Splitter {
         gain_linear: f64,
@@ -831,9 +832,33 @@ impl CompiledDspGraph {
                             ))
                         }
                     }
-                    NodeKind::ExternalPlugin { .. } => {
-                        // Phase 5 attaches live external CLAP/VST3 processor here; safe bypass when absent.
-                        RuntimeProcessor::Bypass
+                    NodeKind::ExternalPlugin {
+                        plugin_id,
+                        format,
+                        path,
+                        mix,
+                        ..
+                    } => {
+                        if matches!(format, pcdsp_core::model::PluginFormat::Clap)
+                            && !path.is_empty()
+                            && !plugin_id.is_empty()
+                        {
+                            match ClapPluginInstance::load(
+                                std::path::Path::new(path),
+                                plugin_id,
+                                sample_rate_hz,
+                                max_frames,
+                                *mix,
+                            ) {
+                                Ok(inst) => {
+                                    total_latency_frames += inst.latency_frames();
+                                    RuntimeProcessor::ClapExternal(Box::new(inst))
+                                }
+                                Err(_) => RuntimeProcessor::Bypass,
+                            }
+                        } else {
+                            RuntimeProcessor::Bypass
+                        }
                     }
                     NodeKind::TruePeakLimiter {
                         ceiling_dbtp,
@@ -1080,6 +1105,14 @@ impl CompiledDspGraph {
                         node.out0_l[i] = l;
                         node.out0_r[i] = r;
                     }
+                }
+                RuntimeProcessor::ClapExternal(plugin) => {
+                    plugin.process_block(
+                        &node.in0_l[..n],
+                        &node.in0_r[..n],
+                        &mut node.out0_l[..n],
+                        &mut node.out0_r[..n],
+                    );
                 }
                 RuntimeProcessor::TruePeakLimiter(lim) => {
                     for i in 0..n {

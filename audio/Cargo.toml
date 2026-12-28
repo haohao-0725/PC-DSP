@@ -6,9 +6,11 @@ license.workspace = true
 description = "Native 64-bit lock-free real-time DSP engine, ASRC routing, measurement capture, NAM inference, and plugin hosting for PC-DSP"
 
 [dependencies]
+clap-sys.workspace = true
 cpal.workspace = true
 ebur128.workspace = true
 hound.workspace = true
+libloading.workspace = true
 pcdsp-core.workspace = true
 realfft.workspace = true
 ringbuf.workspace = true

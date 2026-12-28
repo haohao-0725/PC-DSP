@@ -10,6 +10,7 @@ import type {
   LoadedFirWav,
   MeasurementCaptureResult,
   NamModelInfo,
+  PluginScanReport,
   Profile,
   ProfileCurveAnalysis,
   ProfileSwitchResponse,
@@ -86,5 +87,6 @@ export const api = {
   }) => invoke<TransferFunctionResult>('run_dual_fft_check', params),
   inspectNamModel: (filePath: string) => invoke<NamModelInfo>('inspect_nam_model', { filePath }),
   loadFirWav: (filePath: string) => invoke<LoadedFirWav>('load_fir_wav', { filePath }),
+  scanExternalPlugins: () => invoke<PluginScanReport>('scan_external_plugins'),
   quitApp: () => invoke<void>('quit_app'),
 };

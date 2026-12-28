@@ -9,6 +9,7 @@ use pcdsp_audio::{
     },
     meter::TelemetrySnapshot,
     nam::{load_fir_wav_taps, NamModelInfo, NamStereoProcessor},
+    plugin_host::{scan_system_plugins, PluginScanReport},
     routing::{RoutingConfig, RoutingStatus},
 };
 use pcdsp_core::{
@@ -565,6 +566,20 @@ pub fn load_fir_wav(file_path: String) -> Result<LoadedFirWav, String> {
         taps_l,
         taps_r,
     })
+}
+
+#[tauri::command]
+pub fn scan_external_plugins() -> PluginScanReport {
+    // Prefer crash-isolated sibling `pcdsp-cli` subprocess when installed beside desktop binary
+    let probe_exe = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        #[cfg(target_os = "windows")]
+        let cand = dir.join("pcdsp-cli.exe");
+        #[cfg(not(target_os = "windows"))]
+        let cand = dir.join("pcdsp-cli");
+        cand.is_file().then_some(cand)
+    });
+    scan_system_plugins(&[], probe_exe.as_deref())
 }
 
 #[tauri::command]

@@ -79,6 +79,17 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         blocks: usize,
     },
+
+    /// Isolated single-file plugin prober invoked as a crash-safe subprocess by PC-DSP.
+    ProbePlugin {
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        path: PathBuf,
+    },
+
+    /// Scan standard OS CLAP and VST3 folders (crash-isolated via subprocess).
+    ScanPlugins,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -318,6 +329,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (per_block_us / budget_us) * 100.0,
                 acc
             );
+        }
+        Commands::ProbePlugin { format, path } => {
+            let fmt = if format.eq_ignore_ascii_case("vst3") {
+                pcdsp_core::model::PluginFormat::Vst3
+            } else {
+                pcdsp_core::model::PluginFormat::Clap
+            };
+            let list = pcdsp_audio::plugin_host::probe_plugin_binary(fmt, &path)?;
+            println!("{}", serde_json::to_string(&list)?);
+        }
+        Commands::ScanPlugins => {
+            let self_exe = std::env::current_exe().ok();
+            let report = pcdsp_audio::plugin_host::scan_system_plugins(&[], self_exe.as_deref());
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(())

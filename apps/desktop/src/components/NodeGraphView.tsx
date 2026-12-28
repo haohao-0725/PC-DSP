@@ -108,6 +108,11 @@ export function NodeGraphView({
   const [wiringFrom, setWiringFrom] = useState<{ nodeId: string; port: number } | null>(null);
   const [abSnapshot, setAbSnapshot] = useState<Profile | null>(null);
   const [isBActive, setIsBActive] = useState(false);
+  const [pluginPickerNodeId, setPluginPickerNodeId] = useState<string | null>(null);
+  const [scannedPlugins, setScannedPlugins] = useState<
+    import('../lib/types').PluginScanReport | null
+  >(null);
+  const [scanningPlugins, setScanningPlugins] = useState(false);
 
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{ nodeId: string; dx: number; dy: number } | null>(null);
@@ -1241,14 +1246,111 @@ export function NodeGraphView({
                     </div>
                   </div>
                 </div>
-                {onPickExternalPlugin && (
-                  <button
-                    type="button"
-                    onClick={() => onPickExternalPlugin(selectedNode.id)}
-                    className="px-3 py-1 rounded bg-[#fb7185]/20 border border-[#fb7185]/50 text-[#fda4af] cursor-pointer"
-                  >
-                    從已掃描外掛庫選擇
-                  </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (onPickExternalPlugin) {
+                      onPickExternalPlugin(selectedNode.id);
+                      return;
+                    }
+                    setPluginPickerNodeId(selectedNode.id);
+                    if (!scannedPlugins) {
+                      setScanningPlugins(true);
+                      try {
+                        const rep = await api.scanExternalPlugins();
+                        setScannedPlugins(rep);
+                      } finally {
+                        setScanningPlugins(false);
+                      }
+                    }
+                  }}
+                  className="px-3 py-1 rounded bg-[#fb7185]/20 border border-[#fb7185]/50 text-[#fda4af] cursor-pointer"
+                >
+                  掃描並選擇 CLAP / VST3 外掛
+                </button>
+              </div>
+            )}
+
+            {/* Inline Plugin Browser Drawer for ExternalPlugin Node */}
+            {pluginPickerNodeId === selectedNode.id && selectedNode.kind.type === 'externalPlugin' && (
+              <div className="mt-2 bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded p-2.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[#eceff4]">
+                    已掃描系統 CLAP / VST3 外掛庫（獨立防崩潰探測）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={scanningPlugins}
+                      onClick={async () => {
+                        setScanningPlugins(true);
+                        try {
+                          const rep = await api.scanExternalPlugins();
+                          setScannedPlugins(rep);
+                          onStatusMessage(
+                            `外掛掃描完成：發現 ${rep.plugins.length} 個可用外掛（略過 ${rep.failedFiles.length} 個）`,
+                          );
+                        } finally {
+                          setScanningPlugins(false);
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#20242b] border border-[rgba(236,239,244,0.14)] cursor-pointer"
+                    >
+                      {scanningPlugins ? '掃描中…' : '重新掃描'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPluginPickerNodeId(null)}
+                      className="text-[#737c8a] hover:text-[#eceff4] cursor-pointer"
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+                {scannedPlugins && scannedPlugins.plugins.length > 0 ? (
+                  <div className="max-h-40 overflow-y-auto space-y-1">
+                    {scannedPlugins.plugins.map((pl) => (
+                      <button
+                        key={`${pl.format}-${pl.id}-${pl.path}`}
+                        type="button"
+                        onClick={() => {
+                          updateSingleNode(selectedNode.id, (n) =>
+                            n.kind.type === 'externalPlugin'
+                              ? {
+                                  ...n,
+                                  label: pl.name,
+                                  kind: {
+                                    ...n.kind,
+                                    pluginId: pl.id,
+                                    format: pl.format,
+                                    name: `${pl.name} (${pl.vendor})`,
+                                    path: pl.path,
+                                  },
+                                }
+                              : n,
+                          );
+                          setPluginPickerNodeId(null);
+                          onStatusMessage(`已掛載 ${pl.format.toUpperCase()} 外掛「${pl.name}」至 DSP 機架`);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded bg-[#171a1f] hover:bg-[#20242b] border border-[rgba(236,239,244,0.08)] flex items-center justify-between cursor-pointer"
+                      >
+                        <span>
+                          <span className="font-mono-num text-[10px] px-1 py-0.5 rounded bg-[#0d0f12] text-[#fb7185] mr-2 uppercase">
+                            {pl.format}
+                          </span>
+                          <span className="text-[#eceff4] font-medium">{pl.name}</span>
+                          <span className="text-[#737c8a] ml-2">{pl.vendor}</span>
+                        </span>
+                        <span className="font-mono-num text-[10px] text-[#737c8a]">{pl.version}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[#737c8a] text-[11px] py-2">
+                    {scanningPlugins
+                      ? '正在安全探測系統 CLAP / VST3 目錄…'
+                      : '系統標準 CLAP / VST3 目錄中尚未發現外掛（亦支援 Phase 6 建置之 PC-DSP Monitor CLAP）。'}
+                  </div>
                 )}
               </div>
             )}

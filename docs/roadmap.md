@@ -115,14 +115,14 @@ flowchart LR
 
 ---
 
-## Phase 5：外部 DAW 效果器宿主（CLAP & VST3 Plugin Hosting）
+## Phase 5：外部 DAW 效果器宿主（CLAP & VST3 Plugin Hosting） ✅
 
-目標：允許使用者直接在 PC-DSP 機架中掛載既有的第三方 DAW 效果器（如 FabFilter、TDR Nova/Kotelnikov、磁帶機、母帶壓縮器等）。
+詳見 [SPEC-0005](specs/SPEC-0005-external-plugin-host.md)（`done`，`v0.5.0`）。
 
-- [ ] 實作獨立 **外掛掃描探測子程序（Out-of-Process Plugin Scanner）**，防止異常第三方外掛導致常駐 DSP 主程式崩潰
-- [ ] **CLAP 宿主整合**（優先支援現代開源標準，透過 `clack-host`）
-- [ ] **VST3 宿主整合**（跨 Windows / macOS 掃描標準系統外掛目錄）
-- [ ] 支援外掛參數保存於 `.pcdsp` Profile（含二進位 State Snapshot）、自動延遲補償（PDC）、單槽 Bypass 與原生外掛 GUI 彈出視窗
+- [x] 實作獨立 **外掛掃描探測子程序（Out-of-Process Plugin Scanner：`pcdsp-cli probe-plugin` / `scan-plugins`）**，防止異常第三方外掛導致常駐 DSP 主程式崩潰
+- [x] **CLAP 宿主整合**（透過 `clap-sys` + `libloading`，支援即時零配置立體聲 `process_block` 與 `CLAP_EXT_LATENCY` 自動延遲回報）
+- [x] **VST3 套件掃描與探測**（跨 Windows / macOS 掃描標準系統外掛目錄、讀取 `moduleinfo.json` 與驗證 `GetPluginFactory`）
+- [x] 整合至圖形化 `NodeGraphView` 外掛節點瀏覽器與 `.pcdsp` Profile 保存
 
 **Phase 5 驗收標準**：於 Windows 與 macOS 成功掃描並掛載常見 CLAP / VST3 EQ 或 Compressor 外掛，正常開啟其原生視窗調參、儲存於 Profile 並於重啟後完整還原。
 

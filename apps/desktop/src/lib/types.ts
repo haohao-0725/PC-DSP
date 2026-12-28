@@ -468,3 +468,19 @@ export interface LoadedFirWav {
   tapsL: number[];
   tapsR: number[];
 }
+
+export interface ScannedPluginDescriptor {
+  id: string;
+  name: string;
+  vendor: string;
+  version: string;
+  format: PluginFormat;
+  path: string;
+  description: string;
+}
+
+export interface PluginScanReport {
+  plugins: ScannedPluginDescriptor[];
+  scannedPaths: string[];
+  failedFiles: string[];
+}

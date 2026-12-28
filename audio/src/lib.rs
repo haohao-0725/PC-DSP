@@ -10,6 +10,7 @@ pub mod measurement;
 pub mod meter;
 pub mod nam;
 pub mod offline;
+pub mod plugin_host;
 pub mod routing;
 
 pub use error::AudioError;
