@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- Phase 4（`pcdsp-audio::nam`）：純 Rust 零配置即時 `.nam`（Neural Amp Modeler）推論引擎（完整支援 WaveNet 與 LSTM JSON 模型、Drive / Trim / Wet-Dry / 2x 抗混疊超取樣 / DC Blocker）與外部 `.wav` IR 載入器；`pcdsp-cli nam-bench` 實測雙聲道 WaveNet 推論僅需 `1.73 ms / 5.33 ms` 預算。
+- Phase 4（`pcdsp-desktop::NodeGraphView`）：互動式圖形化節點路由畫布（DAG 串列／並列 Bézier 連線、節點拖曳、一鍵插入並列 NAM 分支、單節點 Bypass、A/B 盲測槽、精簡機架條列切換）與全 DSP 模組參數檢視器。
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

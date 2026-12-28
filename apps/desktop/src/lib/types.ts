@@ -453,3 +453,18 @@ export interface TransferFunctionResult {
   phaseDeg: number[];
   coherence: number[];
 }
+
+export interface NamModelInfo {
+  fileName: string;
+  architecture: string;
+  version: string;
+  sampleRateHz: number | null;
+  parameterCount: number;
+}
+
+export interface LoadedFirWav {
+  label: string;
+  sampleRateHz: number;
+  tapsL: number[];
+  tapsR: number[];
+}

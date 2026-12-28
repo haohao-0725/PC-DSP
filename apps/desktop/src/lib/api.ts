@@ -7,7 +7,9 @@ import type {
   CalibrationVerifyPayload,
   FrequencyResponse,
   GeneratorConfig,
+  LoadedFirWav,
   MeasurementCaptureResult,
+  NamModelInfo,
   Profile,
   ProfileCurveAnalysis,
   ProfileSwitchResponse,
@@ -82,5 +84,7 @@ export const api = {
     outputChannelStart: number;
     applyActiveProfile: boolean;
   }) => invoke<TransferFunctionResult>('run_dual_fft_check', params),
+  inspectNamModel: (filePath: string) => invoke<NamModelInfo>('inspect_nam_model', { filePath }),
+  loadFirWav: (filePath: string) => invoke<LoadedFirWav>('load_fir_wav', { filePath }),
   quitApp: () => invoke<void>('quit_app'),
 };

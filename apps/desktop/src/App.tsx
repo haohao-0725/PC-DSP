@@ -33,8 +33,9 @@ import { VolumeGuardBanner } from './components/VolumeGuardBanner';
 import { MeterRack } from './components/MeterRack';
 import { AcousticChartCanvas, type ChartMode } from './components/AcousticChartCanvas';
 import { CalibrationWizardView } from './components/CalibrationWizardView';
+import { NodeGraphView } from './components/NodeGraphView';
 
-type NavTab = 'monitor' | 'calibrate' | 'generator' | 'routing';
+type NavTab = 'monitor' | 'nodes' | 'calibrate' | 'generator' | 'routing';
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   inputPeakLDb: -120,
@@ -373,6 +374,7 @@ export default function App() {
             {(
               [
                 { id: 'monitor', label: '監聽與 EQ', icon: Sliders },
+                { id: 'nodes', label: '節點路由機架', icon: GitBranch },
                 { id: 'calibrate', label: '聲學量測校正', icon: Activity },
                 { id: 'generator', label: '訊號產生器', icon: Waves },
                 { id: 'routing', label: '裝置與路由', icon: Settings },
@@ -895,6 +897,14 @@ export default function App() {
                 )}
               </div>
             </section>
+          )}
+
+          {activeTab === 'nodes' && (
+            <NodeGraphView
+              profile={activeProfile}
+              onUpdateProfile={(updated) => void persistProfileEdit(updated)}
+              onStatusMessage={(msg) => setStatusMessage(msg)}
+            />
           )}
 
           {activeTab === 'calibrate' && (
