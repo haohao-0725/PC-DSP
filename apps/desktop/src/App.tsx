@@ -7,6 +7,7 @@ import {
   GitBranch,
   Lock,
   Plus,
+  Radio,
   RefreshCw,
   Settings,
   Sliders,
@@ -34,8 +35,9 @@ import { MeterRack } from './components/MeterRack';
 import { AcousticChartCanvas, type ChartMode } from './components/AcousticChartCanvas';
 import { CalibrationWizardView } from './components/CalibrationWizardView';
 import { NodeGraphView } from './components/NodeGraphView';
+import { PaMatrixView } from './components/PaMatrixView';
 
-type NavTab = 'monitor' | 'nodes' | 'calibrate' | 'generator' | 'routing';
+type NavTab = 'monitor' | 'nodes' | 'calibrate' | 'pa' | 'generator' | 'routing';
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   inputPeakLDb: -120,
@@ -376,6 +378,7 @@ export default function App() {
                 { id: 'monitor', label: '監聽與 EQ', icon: Sliders },
                 { id: 'nodes', label: '節點路由機架', icon: GitBranch },
                 { id: 'calibrate', label: '聲學量測校正', icon: Activity },
+                { id: 'pa', label: 'PA 現場調校', icon: Radio },
                 { id: 'generator', label: '訊號產生器', icon: Waves },
                 { id: 'routing', label: '裝置與路由', icon: Settings },
               ] as const
@@ -792,6 +795,14 @@ export default function App() {
                 </div>
               </section>
             </>
+          )}
+
+          {activeTab === 'pa' && (
+            <PaMatrixView
+              activeProfile={activeProfile}
+              onUpdateProfile={(updated) => void persistProfileEdit(updated)}
+              onStatusMessage={(msg) => setStatusMessage(msg)}
+            />
           )}
 
           {activeTab === 'generator' && (

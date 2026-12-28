@@ -1,0 +1,17 @@
+[package]
+name = "pcdsp-monitor-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Companion CLAP DAW monitor bridge plugin sharing PC-DSP 64-bit calibration profiles with offline-render safety bypass"
+
+[lib]
+name = "pcdsp_monitor_plugin"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+clap-sys.workspace = true
+pcdsp-audio.workspace = true
+pcdsp-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

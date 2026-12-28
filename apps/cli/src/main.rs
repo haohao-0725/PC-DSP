@@ -90,6 +90,14 @@ enum Commands {
 
     /// Scan standard OS CLAP and VST3 folders (crash-isolated via subprocess).
     ScanPlugins,
+
+    /// Load a compiled CLAP binary via ClapPluginInstance and run real stereo audio blocks end-to-end.
+    TestClap {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        plugin_id: String,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -343,6 +351,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let self_exe = std::env::current_exe().ok();
             let report = pcdsp_audio::plugin_host::scan_system_plugins(&[], self_exe.as_deref());
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::TestClap { path, plugin_id } => {
+            let mut inst = pcdsp_audio::plugin_host::ClapPluginInstance::load(
+                &path,
+                &plugin_id,
+                48_000.0,
+                256,
+                1.0,
+            )?;
+            let mut in_l = vec![0.0_f64; 256];
+            let mut in_r = vec![0.0_f64; 256];
+            let mut out_l = vec![0.0_f64; 256];
+            let mut out_r = vec![0.0_f64; 256];
+            let mut peak = 0.0_f64;
+            for b in 0..8 {
+                for i in 0..256 {
+                    let t = (b * 256 + i) as f64 / 48_000.0;
+                    in_l[i] = 0.25 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
+                    in_r[i] = 0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+                }
+                inst.process_block(&in_l, &in_r, &mut out_l, &mut out_r);
+                for (&l, &r) in out_l.iter().zip(out_r.iter()) {
+                    if !l.is_finite() || !r.is_finite() {
+                        return Err("CLAP plugin produced non-finite output".into());
+                    }
+                    peak = peak.max(l.abs()).max(r.abs());
+                }
+            }
+            let peak_db = 20.0 * peak.max(1e-12).log10();
+            println!(
+                "CLAP ABI E2E OK: id={} | latency={} frames | 8x256 stereo blocks | peak={:.2} dBFS | finite=true",
+                plugin_id,
+                inst.latency_frames(),
+                peak_db
+            );
         }
     }
     Ok(())

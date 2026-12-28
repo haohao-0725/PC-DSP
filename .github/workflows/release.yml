@@ -1,0 +1,130 @@
+name: Release PC-DSP (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Run Rust workspace tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build CLI and DAW CLAP Monitor Plugin
+        run: cargo build --release -p pcdsp-cli -p pcdsp-monitor-plugin
+
+      - name: Build portable Windows desktop executable
+        working-directory: apps/desktop
+        run: npx tauri build --no-bundle
+
+      - name: Stage and verify Windows release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item target/release/pc-dsp.exe dist-release/pc-dsp.exe
+          Copy-Item target/release/pcdsp-cli.exe dist-release/pcdsp-cli.exe
+          Copy-Item target/release/pcdsp_monitor_plugin.dll "dist-release/PC-DSP-Monitor-windows-x64.clap"
+          ./dist-release/pcdsp-cli.exe probe-plugin --format clap --path "dist-release/PC-DSP-Monitor-windows-x64.clap"
+          ./dist-release/pcdsp-cli.exe test-clap --path "dist-release/PC-DSP-Monitor-windows-x64.clap" --plugin-id com.pcdsp.monitor-bridge
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist-release/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build Universal macOS DMG
+        working-directory: apps/desktop
+        run: npx tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: Build macOS Universal CLAP Monitor Plugin Bundle
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p pcdsp-monitor-plugin
+          cargo build --release --target x86_64-apple-darwin -p pcdsp-monitor-plugin
+          mkdir -p "dist-release/PC-DSP Monitor.clap/Contents/MacOS"
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg dist-release/
+          lipo -create target/aarch64-apple-darwin/release/libpcdsp_monitor_plugin.dylib target/x86_64-apple-darwin/release/libpcdsp_monitor_plugin.dylib -output "dist-release/PC-DSP Monitor.clap/Contents/MacOS/PC-DSP Monitor"
+          cat <<'EOF' > "dist-release/PC-DSP Monitor.clap/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>PC-DSP Monitor</string>
+            <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
+            <key>CFBundleName</key><string>PC-DSP Monitor</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleVersion</key><string>1.0.0</string>
+          </dict>
+          </plist>
+          EOF
+          (cd dist-release && zip -r PC-DSP-Monitor-macos-universal.clap.zip "PC-DSP Monitor.clap" && rm -rf "PC-DSP Monitor.clap")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: dist-release/*
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/pc-dsp.exe
+            release-assets/pcdsp-cli.exe
+            release-assets/*.dmg
+            release-assets/PC-DSP-Monitor-windows-x64.clap
+            release-assets/PC-DSP-Monitor-macos-universal.clap.zip

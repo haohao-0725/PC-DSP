@@ -4,4 +4,4 @@
 
 | 日期 | 主題 | 狀態 | 連結 |
 | --- | --- | --- | --- |
-| *（尚無實測紀錄，Phase 1 起開始登錄）* | — | — | — |
+| 2026-12-28 | Phase 1–6 核心 DSP、ASRC、AutoEQ 與 `.nam` 實測驗證紀錄 | `concluded` | [2026-12-28-phase1-to-phase6-benchmarks.md](2026-12-28-phase1-to-phase6-benchmarks.md) |

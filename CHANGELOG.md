@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+### Added
+- Phase 6（`plugins/pcdsp-monitor-plugin`）：實作純 Rust DAW 專用 CLAP 監聽橋接外掛（`PC-DSP Monitor.clap`，ID `com.pcdsp.monitor-bridge`），完整匯出 `clap_entry`、`CLAP_EXT_AUDIO_PORTS`、`CLAP_EXT_LATENCY` 與 `CLAP_EXT_RENDER`（DAW 離線算圖 `CLAP_RENDER_OFFLINE` 自動位元精準 Bypass），自動同步桌面端 `active-profile.json` 並以相同 64-bit `CompiledDspGraph` 處理（支援 Windows ASIO / macOS CoreAudio DAW）。
+- Phase 6（`pcdsp-desktop::PaMatrixView`）：新增「PA 現場調校」視圖，整合即時雙通道轉移函數（Dual-FFT）＋互動式相干性門檻遮罩（Smaart Coherence Blanking）與多匯流排（Main L/R / Sub / Front Fill / Delay Tower）時間對齊（`ms` / `cm` / `m`）與極性矩陣。
+- Phase 6（`pcdsp-cli test-clap`）：新增真實二進位 CLAP ABI 端對端音訊驗證指令，以 `ClapPluginInstance` 直接載入並實測 `PC-DSP Monitor.clap`。
+- Phase 6（發佈與指南）：新增 Windows（`docs/windows-setup.md`，Audient EVO 4 / Dayton EMM-6 / Virtual Cable）與 macOS（`docs/macos-setup.md`，BlackHole / CoreAudio）完整設定手冊、Phase 1–6 實測研究紀錄（`docs/research/2026-12-28-phase1-to-phase6-benchmarks.md`），以及雙平台 GitHub Actions 發佈工作流（`.github/workflows/release.yml`）。
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

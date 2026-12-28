@@ -455,7 +455,7 @@ impl ClapPluginInstance {
                 name: c"PC-DSP".as_ptr(),
                 vendor: c"PC-DSP".as_ptr(),
                 url: c"https://github.com/pc-dsp".as_ptr(),
-                version: c"0.5.0".as_ptr(),
+                version: c"1.0.0".as_ptr(),
                 get_extension: Some(host_get_extension),
                 request_restart: Some(host_noop),
                 request_process: Some(host_noop),
