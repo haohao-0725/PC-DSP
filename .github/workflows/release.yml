@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.2"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.3"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.2</string>
-            <key>CFBundleVersion</key><string>1.1.2</string>
+            <key>CFBundleShortVersionString</key><string>1.1.3</string>
+            <key>CFBundleVersion</key><string>1.1.3</string>
           </dict>
           </plist>
           EOF
@@ -227,11 +227,10 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.2 重大修復與優化
-          - **修復 macOS 輸入無訊號與麥克風權限**：補齊 `Info.plist`（`NSMicrophoneUsageDescription`）與 `Entitlements.plist`（`com.apple.security.device.audio-input`），讓 macOS 正常彈出權限提示並接收 `PC-DSP Audio` / `BlackHole` / `EMM-6` 音訊。
-          - **重寫並實測驗證 `PC-DSP Audio.driver`**：完整實作雙向 Input/Output 控制、65536 幀零延遲環狀迴路與單調時鐘，並於 macOS CI 通過真實 C 音訊迴路位元自測；同步修復 Bash 3.2 安裝腳本變數語法錯誤。
-          - **macOS 自動橋接 `PC-DSP Audio` 輸入**：偵測到虛擬驅動時自動綁定輸入並排除實體輸出迴授，平常免手動切換輸入通道。
-          - **修復開啟 NAM 時切換訊號產生器至 ESS 瞬間爆效能與持續斷音**：改為零記憶體配置、零 FFT 之 `O(1)` 即時 ESS 合成，並加入 ASRC 尖峰自動歸位、立體聲原子佇列與 CPU FTZ/DAZ 防 Denormal 保護。
+          ### ✨ v1.1.3 重大修復（MacBook 內建喇叭完整顯示）
+          - **修復 macOS 切到 `PC-DSP Audio` 後 MacBook 內建喇叭從輸出清單消失之問題**：將底層音訊引擎 `cpal` 由 `0.15` 升級至 **`0.16`**（修正 `RustAudio/cpal#814` CoreAudio 內建喇叭非預設輸出時被濾除之官方 Bug），並補齊 `host.devices()` 列舉備援。
+          - **優化輸出裝置防迴授顯示**：輸出選單不再隱藏任何裝置，僅將與目前輸入相同的虛擬裝置標記為「目前為輸入來源（停用以防迴授）」。
+          - 承襲 `v1.1.2` 全數修復：macOS 麥克風權限宣告、通過實測之 `PC-DSP Audio.driver`、自動橋接虛擬輸入，以及零配置即時 ESS 合成修復。
           EOF
 
       - uses: softprops/action-gh-release@v2

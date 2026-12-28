@@ -124,9 +124,13 @@ pub fn list_audio_inventory() -> Result<AudioInventory, AudioError> {
     }
 
     let mut outputs = Vec::new();
+    let mut seen_out = std::collections::HashSet::new();
     if let Ok(devs) = host.output_devices() {
         for dev in devs {
             let Ok(name) = dev.name() else { continue };
+            if !seen_out.insert(name.clone()) {
+                continue;
+            }
             let (max_ch, sr) = match dev.default_output_config() {
                 Ok(c) => (c.channels(), c.sample_rate().0),
                 Err(_) => (2, 48_000),
@@ -142,6 +146,31 @@ pub fn list_audio_inventory() -> Result<AudioInventory, AudioError> {
                 default_sample_rate_hz: sr,
                 channel_pairs: build_channel_pairs(DeviceDirection::Output, max_ch),
             });
+        }
+    }
+    // Safety fallback: include any hardware output reported by `host.devices()` that `output_devices()` missed
+    if let Ok(devs) = host.devices() {
+        for dev in devs {
+            let Ok(name) = dev.name() else { continue };
+            if seen_out.contains(&name) {
+                continue;
+            }
+            if let Ok(c) = dev.default_output_config() {
+                seen_out.insert(name.clone());
+                let max_ch = c.channels();
+                let sr = c.sample_rate().0;
+                outputs.push(AudioDeviceInfo {
+                    id: name.clone(),
+                    is_default: default_out.as_deref() == Some(name.as_str()),
+                    is_virtual_hint: is_likely_virtual_device(&name),
+                    name,
+                    host_name: host_name.clone(),
+                    direction: DeviceDirection::Output,
+                    max_channels: max_ch,
+                    default_sample_rate_hz: sr,
+                    channel_pairs: build_channel_pairs(DeviceDirection::Output, max_ch),
+                });
+            }
         }
     }
 
