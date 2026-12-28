@@ -121,6 +121,7 @@ pub fn run() {
             commands::run_dual_fft_check,
             commands::inspect_nam_model,
             commands::load_fir_wav,
+            commands::scan_external_plugins,
             commands::quit_app,
         ])
         .run(tauri::generate_context!())

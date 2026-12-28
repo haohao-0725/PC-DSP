@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- Phase 5（`pcdsp-audio::plugin_host`）：實作原生 CLAP C-ABI 宿主（`ClapPluginInstance`，含零配置即時立體聲處理與 `CLAP_EXT_LATENCY` PDC）、VST3 套件靜態 `moduleinfo.json` 與符號探測，以及獨立防崩潰外掛掃描子程序（`pcdsp-cli probe-plugin` / `scan-plugins`）。
+- Phase 5（`pcdsp-desktop`）：於 `NodeGraphView` 內建系統 CLAP / VST3 外掛瀏覽器，支援一鍵掃描並綁定至 `ExternalPlugin` 節點。
+
 ## [0.4.0] - 2026-12-28
 
 ### Added
