@@ -110,6 +110,8 @@ pub fn run() {
             commands::eval_profile_analysis,
             commands::import_filter_txt,
             commands::export_filter_txt,
+            commands::export_profile_pcdsp,
+            commands::import_profile_pcdsp,
             commands::load_mic_calibration,
             commands::set_master_gain_db,
             commands::set_muted,

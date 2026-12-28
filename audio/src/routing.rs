@@ -246,6 +246,18 @@ impl LiveRoutingEngine {
                 let _ = jh.join();
             }
         }
+        self.callback_xruns.store(0, Ordering::SeqCst);
+        self.callback_overruns.store(0, Ordering::SeqCst);
+        self.buffer_underruns.store(0, Ordering::SeqCst);
+        if let Ok(mut ns) = self.nam_runtime_status.lock() {
+            *ns = "引擎已停止（待機中）".to_string();
+        }
+        if let Ok(mut tl) = self.telemetry_latest.lock() {
+            *tl = TelemetrySnapshot {
+                nam_runtime_status: "引擎已停止（待機中）".to_string(),
+                ..TelemetrySnapshot::default()
+            };
+        }
         if let Ok(mut s) = self.status.lock() {
             s.running = false;
         }
@@ -793,11 +805,20 @@ impl LiveRoutingEngine {
             4096,
         )?;
         let nam_summary = compiled.nam_runtime_summary();
+        let is_running = self.status().running;
         if let Ok(mut ns) = self.nam_runtime_status.lock() {
-            *ns = nam_summary.clone();
+            *ns = if is_running {
+                nam_summary.clone()
+            } else {
+                "引擎已停止（待機中）".to_string()
+            };
         }
         if let Ok(mut tl) = self.telemetry_latest.lock() {
-            tl.nam_runtime_status = nam_summary;
+            tl.nam_runtime_status = if is_running {
+                nam_summary
+            } else {
+                "引擎已停止（待機中）".to_string()
+            };
         }
 
         if let Some(tx) = &self.cmd_tx {

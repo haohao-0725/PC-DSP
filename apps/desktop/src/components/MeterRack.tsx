@@ -4,6 +4,7 @@ import type { TelemetrySnapshot } from '../lib/types';
 
 interface MeterRackProps {
   telemetry: TelemetrySnapshot;
+  engineRunning?: boolean;
   autoHeadroomDb: number;
   masterGainDb: number;
   muted: boolean;
@@ -71,6 +72,7 @@ function VerticalBar({ label, db }: { label: string; db: number }) {
 
 export function MeterRack({
   telemetry,
+  engineRunning = true,
   autoHeadroomDb,
   masterGainDb,
   muted,
@@ -82,9 +84,10 @@ export function MeterRack({
   const fmtDb = (v: number) => (v <= -99 ? '-∞' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
 
   const thumbNorm = faderDbToNorm(masterGainDb);
-  const cpuPct = Math.min(100, telemetry.dspCpuLoadPct);
-  const cpuColor =
-    telemetry.cpuOverload || cpuPct >= 80
+  const cpuPct = engineRunning ? Math.min(100, telemetry.dspCpuLoadPct) : 0;
+  const cpuColor = !engineRunning
+    ? '#737c8a'
+    : telemetry.cpuOverload || cpuPct >= 80
       ? '#e5484d'
       : cpuPct >= 50
         ? '#eab308'
@@ -190,7 +193,11 @@ export function MeterRack({
             />
           </div>
 
-          {telemetry.xruns > 0 ? (
+          {!engineRunning ? (
+            <div className="text-[11px] text-[#737c8a] font-mono-num">
+              引擎已停止 · 待機中
+            </div>
+          ) : telemetry.xruns > 0 ? (
             <div className="pt-1 space-y-1">
               <div className="flex items-center justify-between text-[#fca5a5] text-[11px]">
                 <span className="flex items-center gap-1">

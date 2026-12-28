@@ -24,13 +24,23 @@ use pcdsp_core::{
     model::{NodeKind, OutputGroup, PhysicalWarning, Profile},
     safety::SwitchGuardDecision,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::{
     state::AppState,
-    storage::{active_profile_sync_path, save_workspace, PersistedWorkspace},
+    storage::{active_profile_sync_path, normalize_splitter_ports, save_workspace, PersistedWorkspace},
 };
+
+/// Portable cross-computer `.pcdsp` preset & calibration bundle format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PcdspProfileBundle {
+    pub format: String,
+    pub version: u32,
+    pub exported_at_unix: u64,
+    pub profile: Profile,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -409,6 +419,81 @@ pub fn export_filter_txt(
     let content = export_generic_filter_txt(&active, sr);
     fs::write(&file_path, &content).map_err(|e| format!("寫入匯出檔失敗：{e}"))?;
     Ok(content)
+}
+
+#[tauri::command]
+pub fn export_profile_pcdsp(
+    profile_id: Option<String>,
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let g = state.0.lock().map_err(|e| e.to_string())?;
+    let profile = match profile_id {
+        Some(id) if !id.is_empty() => g
+            .workspace
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| format!("找不到指定預設：{id}"))?,
+        _ => g.active_profile(),
+    };
+
+    let exported_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bundle = PcdspProfileBundle {
+        format: "pcdsp-profile".to_string(),
+        version: 1,
+        exported_at_unix,
+        profile,
+    };
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    fs::write(&file_path, &json).map_err(|e| format!("寫入 .pcdsp 預設檔失敗：{e}"))?;
+    Ok(file_path)
+}
+
+#[tauri::command]
+pub fn import_profile_pcdsp(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<Profile, String> {
+    let raw = fs::read_to_string(&file_path).map_err(|e| format!("讀取 .pcdsp 檔案失敗：{e}"))?;
+    let mut profile = if let Ok(bundle) = serde_json::from_str::<PcdspProfileBundle>(&raw) {
+        bundle.profile
+    } else if let Ok(direct) = serde_json::from_str::<Profile>(&raw) {
+        direct
+    } else {
+        return Err("檔案格式無效：請選擇由 PC-DSP 匯出的 .pcdsp 設定檔".to_string());
+    };
+
+    normalize_splitter_ports(&mut profile);
+    profile
+        .graph
+        .validate_and_toposort()
+        .map_err(|e| format!("匯入的 DSP 路由圖驗證失敗：{e}"))?;
+
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    let prev = g.active_profile();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if g.workspace.profiles.iter().any(|p| p.id == profile.id) {
+        profile.id = format!("imported-{stamp}");
+    }
+    if g.workspace.profiles.iter().any(|p| p.name == profile.name) {
+        profile.name = format!("{} (匯入)", profile.name);
+    }
+    profile.hotkey = None;
+
+    g.workspace.profiles.push(profile.clone());
+    g.workspace.active_profile_id = profile.id.clone();
+    let _ = g.engine.swap_profile(&prev, &profile);
+    save_workspace(&g.workspace)?;
+    g.sync_active_profile_file();
+    Ok(profile)
 }
 
 #[tauri::command]

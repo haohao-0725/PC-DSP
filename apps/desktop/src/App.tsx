@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
+  Check,
+  ChevronUp,
   Cpu,
   GitBranch,
   Monitor,
@@ -63,7 +66,7 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
   cpuOverload: false,
   callbackOverruns: 0,
   bufferUnderruns: 0,
-  namRuntimeStatus: '引擎待命中',
+  namRuntimeStatus: '引擎已停止（待機中）',
   asrcDriftPpm: 0,
   rtaFreqsHz: [],
   rtaBinsDb: [],
@@ -83,6 +86,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('studio');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [scaleMenuOpen, setScaleMenuOpen] = useState(false);
+  const scaleMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Persisted UI zoom scale (scales root rem cleanly without breaking HiDPI canvas pointer math!)
   const [uiScale, setUiScale] = useState<number>(() => {
@@ -99,6 +104,24 @@ export default function App() {
     document.documentElement.style.fontSize = `${(16 * uiScale).toFixed(2)}px`;
     window.localStorage.setItem('pcdsp_ui_scale', String(uiScale));
   }, [uiScale]);
+
+  useEffect(() => {
+    if (!scaleMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (scaleMenuRef.current && !scaleMenuRef.current.contains(e.target as Node)) {
+        setScaleMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setScaleMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [scaleMenuOpen]);
 
   // Globally disable default browser WebView2 right-click menu & accidental F5/Ctrl+R reload
   useEffect(() => {
@@ -426,7 +449,8 @@ export default function App() {
       if (routingStatus.running) {
         const st = await api.stopRouting();
         setRoutingStatus(st);
-        setStatusMessage('已停止即時音訊路由引擎');
+        setTelemetry(EMPTY_TELEMETRY);
+        setStatusMessage('已停止即時音訊路由引擎（電平與效能監控已歸零）');
       } else {
         const st = await api.applyRouting(routingDraft);
         setRoutingStatus(st);
@@ -434,6 +458,50 @@ export default function App() {
       }
     } catch (err) {
       setStatusMessage(`音訊路由錯誤：${String(err)}`);
+    }
+  };
+
+  const handleExportProfilePcdsp = async (profileId: string, profileName: string) => {
+    const safeName = profileName.replace(/[\\/:*?"<>|]/g, '_');
+    const dest = await save({
+      defaultPath: `${safeName}.pcdsp`,
+      filters: [{ name: 'PC-DSP 校正預設檔', extensions: ['pcdsp'] }],
+    });
+    if (!dest) return;
+    try {
+      await api.exportProfilePcdsp(dest, profileId);
+      setStatusMessage(`已匯出完整校正預設檔至 ${dest}（可直接匯入其他 Windows / macOS 電腦）`);
+    } catch (err) {
+      setStatusMessage(`匯出 .pcdsp 失敗：${String(err)}`);
+    }
+  };
+
+  const handleImportProfilePcdsp = async () => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: 'PC-DSP 校正預設檔', extensions: ['pcdsp', 'json'] }],
+    });
+    if (typeof picked !== 'string') return;
+    try {
+      const imported = await api.importProfilePcdsp(picked);
+      setUndoStack([]);
+      setRedoStack([]);
+      setBoot((prev) =>
+        prev
+          ? {
+              ...prev,
+              workspace: {
+                ...prev.workspace,
+                activeProfileId: imported.id,
+                profiles: [...prev.workspace.profiles, imported],
+              },
+            }
+          : prev,
+      );
+      await refreshAnalysis(imported, routingStatus?.sampleRateHz);
+      setStatusMessage(`已匯入並套用預設「${imported.name}」`);
+    } catch (err) {
+      setStatusMessage(`匯入 .pcdsp 失敗：${String(err)}`);
     }
   };
 
@@ -462,13 +530,16 @@ export default function App() {
     );
   }
 
+  // Honest telemetry guard: when engine is stopped, always display zeroed idle telemetry
+  const displayTelemetry: TelemetrySnapshot = routingStatus.running ? telemetry : EMPTY_TELEMETRY;
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121418] text-[#eceff4] overflow-hidden">
       <TopHardwareBar
         profiles={boot.workspace.profiles}
         activeProfileId={boot.workspace.activeProfileId}
         routingStatus={routingStatus}
-        telemetry={telemetry}
+        telemetry={displayTelemetry}
         globalBypass={boot.globalBypass}
         onSwitchProfile={(id) => void handleSwitchProfile(id)}
         onToggleBypass={() => void handleToggleBypass()}
@@ -525,8 +596,8 @@ export default function App() {
           </div>
 
           <div className="space-y-2 pt-2 border-t border-[rgba(236,239,244,0.06)]">
-            {/* Quick UI Zoom Selector */}
-            <div className="px-1 space-y-1">
+            {/* Quick UI Zoom Selector (Opens UPWARD so options never clip off viewport bottom!) */}
+            <div ref={scaleMenuRef} className="px-1 space-y-1 relative">
               <div className="flex items-center justify-between text-[11px] text-[#737c8a]">
                 <span className="flex items-center gap-1">
                   <Monitor className="w-3 h-3" />
@@ -534,18 +605,46 @@ export default function App() {
                 </span>
                 <span className="font-mono-num text-[#a0a8b4]">{Math.round(uiScale * 100)}%</span>
               </div>
-              <select
+              <button
+                type="button"
                 aria-label="介面縮放比例"
-                value={uiScale}
-                onChange={(e) => setUiScale(Number(e.target.value))}
-                className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 text-xs font-mono-num text-[#eceff4]"
+                aria-expanded={scaleMenuOpen}
+                onClick={() => setScaleMenuOpen((v) => !v)}
+                className="w-full flex items-center justify-between bg-[#0d0f12] hover:bg-[#171a1f] border border-[rgba(236,239,244,0.14)] rounded px-2.5 py-1.5 text-xs font-mono-num text-[#eceff4] cursor-pointer transition-colors"
               >
-                {UI_SCALE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                <span>{Math.round(uiScale * 100)}%</span>
+                <ChevronUp
+                  className={`w-3.5 h-3.5 text-[#a0a8b4] transition-transform ${
+                    scaleMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {scaleMenuOpen && (
+                <div className="absolute bottom-full left-1 right-1 mb-1.5 z-50 bg-[#171a1f] border border-[rgba(236,239,244,0.18)] rounded-md shadow-2xl p-1 space-y-0.5">
+                  {UI_SCALE_OPTIONS.map((opt) => {
+                    const selected = Math.abs(opt.value - uiScale) < 0.01;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setUiScale(opt.value);
+                          setScaleMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs font-mono-num cursor-pointer transition-colors ${
+                          selected
+                            ? 'bg-[#38bdf8]/20 text-[#38bdf8] font-semibold'
+                            : 'text-[#eceff4] hover:bg-[#20242b]'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {selected && <Check className="w-3.5 h-3.5" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Discreet tucked-away Advanced PA entry */}
@@ -584,7 +683,7 @@ export default function App() {
             <UnifiedStudioView
               profile={activeProfile}
               analysis={analysis}
-              telemetry={telemetry}
+              telemetry={displayTelemetry}
               routingStatus={routingStatus}
               bundledNams={bundledNams}
               canUndo={undoStack.length > 0}
@@ -918,7 +1017,7 @@ export default function App() {
                       <Cpu className="w-4 h-4 text-[#34c77b]" />
                       <span>即時效能與 NAM 執行診斷</span>
                     </h2>
-                    {telemetry.xruns > 0 && (
+                    {displayTelemetry.xruns > 0 && (
                       <button
                         type="button"
                         onClick={() => void handleResetXruns()}
@@ -932,32 +1031,32 @@ export default function App() {
                     <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
                       <div className="text-[#737c8a] text-[11px]">DSP 執行緒負載</div>
                       <div className="text-sm font-semibold text-[#eceff4] mt-0.5">
-                        {telemetry.dspCpuLoadPct.toFixed(1)}%
+                        {displayTelemetry.dspCpuLoadPct.toFixed(1)}%
                       </div>
                     </div>
                     <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
                       <div className="text-[#737c8a] text-[11px]">回呼逾時 Overrun</div>
                       <div
                         className={`text-sm font-semibold mt-0.5 ${
-                          telemetry.callbackOverruns > 0 ? 'text-[#e5484d]' : 'text-[#34c77b]'
+                          displayTelemetry.callbackOverruns > 0 ? 'text-[#e5484d]' : 'text-[#34c77b]'
                         }`}
                       >
-                        {telemetry.callbackOverruns}
+                        {displayTelemetry.callbackOverruns}
                       </div>
                     </div>
                     <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
                       <div className="text-[#737c8a] text-[11px]">緩衝欠載 Underrun</div>
                       <div
                         className={`text-sm font-semibold mt-0.5 ${
-                          telemetry.bufferUnderruns > 0 ? 'text-[#eab308]' : 'text-[#34c77b]'
+                          displayTelemetry.bufferUnderruns > 0 ? 'text-[#eab308]' : 'text-[#34c77b]'
                         }`}
                       >
-                        {telemetry.bufferUnderruns}
+                        {displayTelemetry.bufferUnderruns}
                       </div>
                     </div>
                   </div>
                   <div className="bg-[#0d0f12] px-3 py-2 rounded border border-[rgba(236,239,244,0.08)] font-mono-num text-[11px] text-[#a0a8b4]">
-                    NAM 狀態：<span className="text-[#eceff4]">{telemetry.namRuntimeStatus}</span>
+                    NAM 狀態：<span className="text-[#eceff4]">{displayTelemetry.namRuntimeStatus}</span>
                   </div>
                 </section>
               </div>
@@ -975,8 +1074,9 @@ export default function App() {
 
         {/* Right Telemetry Meter Rack */}
         <MeterRack
-          telemetry={telemetry}
-          autoHeadroomDb={analysis?.autoHeadroomDb ?? telemetry.autoHeadroomDb}
+          telemetry={displayTelemetry}
+          engineRunning={routingStatus.running}
+          autoHeadroomDb={analysis?.autoHeadroomDb ?? displayTelemetry.autoHeadroomDb}
           masterGainDb={boot.workspace.masterGainDb}
           muted={boot.muted}
           onMasterGainChange={(db) => void handleMasterGainChange(db)}
@@ -994,6 +1094,8 @@ export default function App() {
           onRename={handleRenameProfile}
           onDuplicate={handleDuplicateProfile}
           onDelete={handleDeleteProfile}
+          onExportPcdsp={handleExportProfilePcdsp}
+          onImportPcdsp={handleImportProfilePcdsp}
           onSelect={async (id) => {
             await handleSwitchProfile(id);
             setProfileModalOpen(false);
