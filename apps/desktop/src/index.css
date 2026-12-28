@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --dsp-bg-deep: #0d0f12;
+  --dsp-bg-base: #121418;
+  --dsp-bg-panel: #171a1f;
+  --dsp-bg-raised: #20242b;
+  --dsp-border: rgba(236, 239, 244, 0.08);
+  --dsp-border-strong: rgba(236, 239, 244, 0.16);
+  --dsp-text-primary: #eceff4;
+  --dsp-text-secondary: #a0a8b4;
+  --dsp-text-muted: #737c8a;
+  --dsp-accent: #38bdf8;
+  --dsp-accent-dim: #2ea8d6;
+  --dsp-amber: #f59e0b;
+  --dsp-safe: #34c77b;
+  --dsp-warn: #eab308;
+  --dsp-danger: #e5484d;
+  --dsp-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--dsp-bg-base);
+  color: var(--dsp-text-primary);
+  font-family:
+    "Noto Sans TC",
+    "PingFang TC",
+    "Microsoft JhengHei UI",
+    "Microsoft JhengHei",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  line-height: 1.45;
+  line-break: strict;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-num {
+  font-family:
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "SF Mono",
+    Consolas,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.dsp-panel {
+  background-color: var(--dsp-bg-panel);
+  border: 1px solid var(--dsp-border);
+}
+
+.dsp-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family:
+    "JetBrains Mono",
+    "Cascadia Mono",
+    Consolas,
+    monospace;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--dsp-text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+input[type="range"] {
+  accent-color: var(--dsp-accent);
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(236, 239, 244, 0.14);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(236, 239, 244, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

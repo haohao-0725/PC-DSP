@@ -4,10 +4,11 @@ members = [
   "core",
   "audio",
   "apps/cli",
+  "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -17,9 +18,12 @@ pcdsp-audio = { path = "audio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 rustfft = "6.4"
 realfft = "3.5"
 cpal = "0.15"
+ringbuf = "0.4"
 ebur128 = "0.1"
 hound = "3.5"
