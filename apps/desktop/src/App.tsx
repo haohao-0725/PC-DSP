@@ -7,7 +7,6 @@ import {
   GitBranch,
   Lock,
   Plus,
-  Radio,
   RefreshCw,
   Settings,
   Sliders,
@@ -33,6 +32,7 @@ import { TopHardwareBar } from './components/TopHardwareBar';
 import { VolumeGuardBanner } from './components/VolumeGuardBanner';
 import { MeterRack } from './components/MeterRack';
 import { AcousticChartCanvas, type ChartMode } from './components/AcousticChartCanvas';
+import { CalibrationWizardView } from './components/CalibrationWizardView';
 
 type NavTab = 'monitor' | 'calibrate' | 'generator' | 'routing';
 
@@ -898,15 +898,15 @@ export default function App() {
           )}
 
           {activeTab === 'calibrate' && (
-            <section className="dsp-panel rounded p-4 space-y-3 text-xs">
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <Radio className="w-4 h-4 text-[#38bdf8]" />
-                <span>聲學量測與全自動校正精靈（將於 Phase 3 全面上線完整圖表與全雙工掃頻）</span>
-              </div>
-              <p className="text-[#a0a8b4]">
-                目前可先行載入您的 Dayton EMM-6 校準檔（<span className="font-mono-num">{boot.micCalName ?? '尚未載入'}</span>），Phase 3 將即時掛接全雙工 ESS 掃頻、CSD 瀑布圖、THD 失真與自動二次驗證對比。
-              </p>
-            </section>
+            <CalibrationWizardView
+              activeProfile={activeProfile}
+              inventory={inventory}
+              micCalName={boot.micCalName}
+              sampleRateHz={routingStatus.sampleRateHz}
+              onMicCalLoaded={(name) => setBoot((prev) => (prev ? { ...prev, micCalName: name } : prev))}
+              onProfileVerified={(updated) => void persistProfileEdit(updated)}
+              onStatusMessage={(msg) => setStatusMessage(msg)}
+            />
           )}
 
           {activeTab === 'routing' && (

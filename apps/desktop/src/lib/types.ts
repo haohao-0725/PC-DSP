@@ -341,3 +341,115 @@ export interface ProfileCurveAnalysis {
   midbandReferenceDb: number;
   warnings: PhysicalWarning[];
 }
+
+export interface EssConfig {
+  sampleRateHz: number;
+  startHz: number;
+  endHz: number;
+  durationS: number;
+  levelDbfs: number;
+  includeTimingChirp: boolean;
+}
+
+export interface SweepCaptureRequest {
+  micDeviceName: string | null;
+  micChannelIndex: number;
+  outputDeviceName: string | null;
+  outputChannelStart: number;
+  sweepChannel: GeneratorChannel;
+  essConfig: EssConfig;
+  fdwCycles: number | null;
+  numPoints: number;
+  useSimulatedRoom: boolean;
+}
+
+export interface ImpulseResponse {
+  sampleRateHz: number;
+  samples: number[];
+  peakIndex: number;
+  arrivalMs: number;
+  distanceCm: number;
+  peakAmplitude: number;
+  snrDb: number;
+}
+
+export interface FrequencyResponse {
+  freqsHz: number[];
+  magnitudeDb: number[];
+  wrappedPhaseDeg: number[];
+  unwrappedPhaseDeg: number[];
+  minPhaseDeg: number[];
+  excessPhaseDeg: number[];
+  groupDelayMs: number[];
+}
+
+export interface CsdWaterfall {
+  freqsHz: number[];
+  timesMs: number[];
+  slicesDb: number[][];
+}
+
+export interface ThdAnalysis {
+  freqsHz: number[];
+  h2Percent: number[];
+  h3Percent: number[];
+  thdPercent: number[];
+  avgThdMidbandPercent: number;
+}
+
+export interface MeasurementCaptureResult {
+  ir: ImpulseResponse;
+  rawFr: FrequencyResponse;
+  smoothedFr: FrequencyResponse;
+  csd: CsdWaterfall;
+  thd: ThdAnalysis;
+  pointsAveraged: number;
+  micCalApplied: string | null;
+  simulated: boolean;
+  clippedOutput: boolean;
+}
+
+export interface AutoEqConfig {
+  sampleRateHz: number;
+  maxBands: number;
+  minFreqHz: number;
+  maxFreqHz: number;
+  targetCurve: TargetCurve;
+  guardrails: PhysicalGuardrailConfig;
+  nullIgnoreDepthDb: number;
+  topology: BiquadTopology;
+  generateFir: boolean;
+  firTaps: number;
+  firPhaseMode: FirPhaseMode;
+}
+
+export interface AutoEqResult {
+  bands: PeqBand[];
+  firTaps: number[] | null;
+  freqsHz: number[];
+  targetDb: number[];
+  measuredAlignedDb: number[];
+  eqCurveDb: number[];
+  predictedAfterDb: number[];
+  autoHeadroomDb: number;
+  rmseBeforeDb: number;
+  rmseAfterDb: number;
+  maxDeviationBeforeDb: number;
+  maxDeviationAfterDb: number;
+  warnings: PhysicalWarning[];
+}
+
+export interface CalibrationVerifyPayload {
+  updatedProfile: Profile;
+  autoeq: AutoEqResult;
+  afterCapture: MeasurementCaptureResult;
+  rmseBeforeDb: number;
+  rmseAfterDb: number;
+}
+
+export interface TransferFunctionResult {
+  freqsHz: number[];
+  magnitudeDb: number[];
+  phaseDeg: number[];
+  coherence: number[];
+}

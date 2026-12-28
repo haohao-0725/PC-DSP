@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- Phase 3（`pcdsp-audio::measurement`）：實作 `cpal` 全雙工同步 ESS 掃頻量測引擎（支援 Dayton EMM-6 XLR 通道、多點空間平均、自動套用並二次驗證掃頻、雙通道轉移函數與相干性擷取，以及離線 DIY 密封箱模擬房間模式）。
+- Phase 3（`pcdsp-desktop`）：完整 4 步驟引導式自動校正精靈與 7 模式 HiDPI Canvas 聲學分析儀（頻率響應＋即時平滑度切換、相位／最小相位／群延遲、脈衝響應 ms/cm 尺標、2.5D CSD 瀑布圖、聲譜衰減圖、H2/H3/THD 失真圖與雙通道相干性圖）。
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

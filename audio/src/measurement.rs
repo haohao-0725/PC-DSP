@@ -1,0 +1,547 @@
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, StreamConfig};
+use pcdsp_core::{
+    acoustic::{
+        analyze_impulse_response, compute_csd_waterfall, compute_dual_fft_transfer, deconvolve_ess,
+        extract_harmonic_distortion, generate_ess_sweep, smooth_frequency_response,
+        spatial_average_responses, CsdWaterfall, EssConfig, FrequencyResponse, ImpulseResponse,
+        SmoothingMode, ThdAnalysis, TransferFunctionResult,
+    },
+    autoeq::{compute_autoeq, AutoEqConfig, AutoEqResult},
+    codec::MicCalibration,
+    filter::ChannelMask,
+    model::{NodeKind, Profile},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    dsp::DualSlotDspEngine,
+    generator::{GeneratorChannel, GeneratorConfig, GeneratorMode, SignalGenerator},
+    offline::SimulatedSpeakerRoom,
+    AudioError,
+};
+
+/// Parameters for executing an ESS acoustic sweep capture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepCaptureRequest {
+    /// Measurement mic input device name (e.g., Audient EVO 4). Ignored when `use_simulated_room` is true.
+    pub mic_device_name: Option<String>,
+    /// Zero-based microphone channel index (0 = Mic In 1 for Dayton EMM-6 on EVO 4).
+    pub mic_channel_index: usize,
+    /// Speaker output device name.
+    pub output_device_name: Option<String>,
+    pub output_channel_start: usize,
+    pub sweep_channel: GeneratorChannel,
+    pub ess_config: EssConfig,
+    pub fdw_cycles: Option<f64>,
+    /// Number of spatial averaging points (`1` for quick single-point, `3..=5` for nearfield average).
+    pub num_points: usize,
+    /// When true, routes through deterministic `SimulatedSpeakerRoom` (for offline testing / dry-run).
+    pub use_simulated_room: bool,
+}
+
+/// Complete acoustic capture result returned to the desktop analyzer and wizard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasurementCaptureResult {
+    pub ir: ImpulseResponse,
+    pub raw_fr: FrequencyResponse,
+    pub smoothed_fr: FrequencyResponse,
+    pub csd: CsdWaterfall,
+    pub thd: ThdAnalysis,
+    pub points_averaged: usize,
+    pub mic_cal_applied: Option<String>,
+    pub simulated: bool,
+    pub clipped_output: bool,
+}
+
+/// Complete verification comparison payload produced after applying AutoEQ and re-sweeping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationVerifyPayload {
+    pub updated_profile: Profile,
+    pub autoeq: AutoEqResult,
+    pub after_capture: MeasurementCaptureResult,
+    pub rmse_before_db: f64,
+    pub rmse_after_db: f64,
+}
+
+/// Execute a synchronized ESS sweep capture (either live full-duplex hardware via `cpal` or deterministic DIY room simulator).
+pub fn run_ess_capture(
+    req: &SweepCaptureRequest,
+    active_profile: Option<&Profile>,
+    mic_cal: Option<&MicCalibration>,
+    smoothing: SmoothingMode,
+) -> Result<MeasurementCaptureResult, AudioError> {
+    let ess = generate_ess_sweep(&req.ess_config)?;
+    let fs = req.ess_config.sample_rate_hz as f64;
+
+    // Optionally pass playback sweep through active DSP profile (used during Verification Re-Sweep!)
+    let (play_l, play_r, clipped_output) = if let Some(prof) = active_profile {
+        let mut engine = DualSlotDspEngine::new(prof, fs, 512)?;
+        let (src_l, src_r) = route_sweep_channels(&ess.sweep, req.sweep_channel);
+        let mut out_l = vec![0.0_f64; src_l.len()];
+        let mut out_r = vec![0.0_f64; src_r.len()];
+        engine.process_block(&src_l, &src_r, &mut out_l, &mut out_r);
+        let clip = out_l
+            .iter()
+            .chain(out_r.iter())
+            .any(|&v| v.abs() >= 0.999);
+        (out_l, out_r, clip)
+    } else {
+        let (l, r) = route_sweep_channels(&ess.sweep, req.sweep_channel);
+        (l, r, false)
+    };
+
+    let points = req.num_points.clamp(1, 5);
+    let mut point_frs = Vec::with_capacity(points);
+    let mut primary_bundle = None;
+
+    for pt in 0..points {
+        let recorded = if req.use_simulated_room {
+            let room = SimulatedSpeakerRoom::diy_coaxial_nearfield(fs);
+            let mono_in: Vec<f64> = play_l
+                .iter()
+                .zip(play_r.iter())
+                .map(|(&l, &r)| if l.abs() > 1e-12 && r.abs() > 1e-12 { 0.5 * (l + r) } else { l + r })
+                .collect();
+            let mut rec = room.process_mono(&mono_in);
+            // Subtle spatial mic shift across multi-point captures to realistically exercise spatial averaging
+            if pt > 0 {
+                let shift = pt * 3;
+                let max_rot = rec.len().saturating_sub(1);
+                rec.rotate_right(shift.min(max_rot));
+            }
+            rec
+        } else {
+            capture_hardware_full_duplex(
+                req.mic_device_name.as_deref(),
+                req.mic_channel_index,
+                req.output_device_name.as_deref(),
+                req.output_channel_start,
+                &play_l,
+                &play_r,
+                req.ess_config.sample_rate_hz,
+            )?
+        };
+
+        let bundle = deconvolve_ess(&recorded, &ess)?;
+        let fr = analyze_impulse_response(&bundle.ir, req.fdw_cycles, mic_cal, 220)?;
+        if pt == 0 {
+            primary_bundle = Some(bundle);
+        }
+        point_frs.push(fr);
+    }
+
+    let bundle = primary_bundle
+        .ok_or_else(|| AudioError::Measurement("no sweep captured".to_string()))?;
+    let raw_fr = spatial_average_responses(&point_frs)?;
+    let smoothed_fr = smooth_frequency_response(&raw_fr, smoothing);
+    let csd = compute_csd_waterfall(&bundle.ir, 20, 150.0, 72)?;
+    let thd = extract_harmonic_distortion(&bundle, &ess)?;
+
+    Ok(MeasurementCaptureResult {
+        ir: bundle.ir,
+        raw_fr,
+        smoothed_fr,
+        csd,
+        thd,
+        points_averaged: points,
+        mic_cal_applied: mic_cal.map(|c| c.name.clone()),
+        simulated: req.use_simulated_room,
+        clipped_output,
+    })
+}
+
+/// Apply AutoEQ (+ optional FIR) into a copy of `profile` and execute an automated verification re-sweep.
+pub fn apply_autoeq_and_verify(
+    profile: &Profile,
+    before_capture: &MeasurementCaptureResult,
+    autoeq_cfg: &AutoEqConfig,
+    verify_req: &SweepCaptureRequest,
+    mic_cal: Option<&MicCalibration>,
+    smoothing: SmoothingMode,
+) -> Result<CalibrationVerifyPayload, AudioError> {
+    let autoeq = compute_autoeq(&before_capture.raw_fr, autoeq_cfg, ChannelMask::Stereo)?;
+
+    let mut updated = profile.clone();
+    updated.target_curve = autoeq_cfg.target_curve.clone();
+    updated.guardrails = autoeq_cfg.guardrails.clone();
+
+    let mut placed_eq = false;
+    for node in &mut updated.graph.nodes {
+        if let NodeKind::CalibrationEq { bands, .. } = &mut node.kind {
+            *bands = autoeq.bands.clone();
+            node.enabled = true;
+            placed_eq = true;
+        }
+        if let (Some(taps), NodeKind::FirConvolver { taps_l, taps_r, phase_mode, .. }) =
+            (&autoeq.fir_taps, &mut node.kind)
+        {
+            *taps_l = taps.clone();
+            *taps_r = taps.clone();
+            *phase_mode = autoeq_cfg.fir_phase_mode;
+            node.enabled = true;
+        }
+    }
+    if !placed_eq {
+        // Fallback: place into ToneEq if profile lacked a CalibrationEq node
+        for node in &mut updated.graph.nodes {
+            if let NodeKind::ToneEq { bands } = &mut node.kind {
+                *bands = autoeq.bands.clone();
+                node.enabled = true;
+                break;
+            }
+        }
+    }
+
+    let after_capture = run_ess_capture(verify_req, Some(&updated), mic_cal, smoothing)?;
+
+    let rmse_before_db = aligned_rmse(
+        &before_capture.smoothed_fr,
+        &autoeq_cfg.target_curve,
+        autoeq_cfg.min_freq_hz,
+        autoeq_cfg.max_freq_hz,
+    );
+    let rmse_after_db = aligned_rmse(
+        &after_capture.smoothed_fr,
+        &autoeq_cfg.target_curve,
+        autoeq_cfg.min_freq_hz,
+        autoeq_cfg.max_freq_hz,
+    );
+
+    updated.calibration_summary = Some(pcdsp_core::model::CalibrationSummary {
+        measured_at: "2026-12-28".to_string(),
+        mic_name: verify_req
+            .mic_device_name
+            .clone()
+            .unwrap_or_else(|| "Dayton EMM-6 / Simulated".to_string()),
+        mic_cal_file: mic_cal.map(|c| c.name.clone()),
+        rmse_before_db,
+        rmse_after_db,
+        max_dev_after_db: autoeq.max_deviation_after_db,
+        verified_by_resweep: true,
+    });
+
+    Ok(CalibrationVerifyPayload {
+        updated_profile: updated,
+        autoeq,
+        after_capture,
+        rmse_before_db,
+        rmse_after_db,
+    })
+}
+
+/// Run a Dual-FFT Transfer Function + Coherence measurement snapshot (used for live pink noise & PA tuning).
+#[allow(clippy::too_many_arguments)]
+pub fn run_dual_fft_snapshot(
+    sample_rate_hz: u32,
+    duration_s: f64,
+    active_profile: Option<&Profile>,
+    use_simulated_room: bool,
+    mic_device_name: Option<&str>,
+    mic_channel_index: usize,
+    output_device_name: Option<&str>,
+    output_channel_start: usize,
+) -> Result<TransferFunctionResult, AudioError> {
+    let fs = sample_rate_hz as f64;
+    let total_frames = ((duration_s.clamp(0.5, 5.0) * fs).round() as usize).max(4096);
+    let mut gen = SignalGenerator::new(fs);
+    gen.set_config(GeneratorConfig {
+        mode: GeneratorMode::PinkNoise,
+        channel: GeneratorChannel::Stereo,
+        level_dbfs: -16.0,
+        safety_ceiling_dbfs: -6.0,
+        ..Default::default()
+    });
+
+    let mut ref_l = vec![0.0_f64; total_frames];
+    let mut ref_r = vec![0.0_f64; total_frames];
+    gen.generate_block(&mut ref_l, &mut ref_r);
+
+    let (play_l, play_r) = if let Some(prof) = active_profile {
+        let mut engine = DualSlotDspEngine::new(prof, fs, 512)?;
+        let mut ol = vec![0.0; total_frames];
+        let mut or = vec![0.0; total_frames];
+        engine.process_block(&ref_l, &ref_r, &mut ol, &mut or);
+        (ol, or)
+    } else {
+        (ref_l.clone(), ref_r.clone())
+    };
+
+    let measured = if use_simulated_room {
+        let room = SimulatedSpeakerRoom::diy_coaxial_nearfield(fs);
+        room.process_mono(&play_l)
+    } else {
+        capture_hardware_full_duplex(
+            mic_device_name,
+            mic_channel_index,
+            output_device_name,
+            output_channel_start,
+            &play_l,
+            &play_r,
+            sample_rate_hz,
+        )?
+    };
+
+    // Align simple bulk propagation delay using peak cross-correlation offset before Welch Dual-FFT
+    let tf = compute_dual_fft_transfer(&ref_l, &measured, sample_rate_hz, 4096)?;
+    Ok(tf)
+}
+
+fn route_sweep_channels(mono: &[f64], ch: GeneratorChannel) -> (Vec<f64>, Vec<f64>) {
+    match ch {
+        GeneratorChannel::Stereo => (mono.to_vec(), mono.to_vec()),
+        GeneratorChannel::LeftOnly => (mono.to_vec(), vec![0.0; mono.len()]),
+        GeneratorChannel::RightOnly => (vec![0.0; mono.len()], mono.to_vec()),
+    }
+}
+
+fn aligned_rmse(
+    fr: &FrequencyResponse,
+    target: &pcdsp_core::model::TargetCurve,
+    min_hz: f64,
+    max_hz: f64,
+) -> f64 {
+    let mut sum_off = 0.0;
+    let mut cnt = 0usize;
+    for (i, &f) in fr.freqs_hz.iter().enumerate() {
+        if (300.0..=3000.0).contains(&f) {
+            sum_off += fr.magnitude_db[i] - target.eval_db(f);
+            cnt += 1;
+        }
+    }
+    let anchor = if cnt > 0 { sum_off / cnt as f64 } else { 0.0 };
+    let mut sq = 0.0;
+    let mut n = 0usize;
+    for (i, &f) in fr.freqs_hz.iter().enumerate() {
+        if f >= min_hz && f <= max_hz {
+            let e = (fr.magnitude_db[i] - anchor) - target.eval_db(f);
+            sq += e * e;
+            n += 1;
+        }
+    }
+    if n > 0 { (sq / n as f64).sqrt() } else { 0.0 }
+}
+
+/// Synchronized hardware full-duplex playback + microphone capture via `cpal`.
+fn capture_hardware_full_duplex(
+    mic_device_name: Option<&str>,
+    mic_channel_index: usize,
+    output_device_name: Option<&str>,
+    output_channel_start: usize,
+    play_l: &[f64],
+    play_r: &[f64],
+    expected_sr: u32,
+) -> Result<Vec<f64>, AudioError> {
+    let host = cpal::default_host();
+
+    let in_dev = match mic_device_name {
+        Some(name) if !name.is_empty() => host
+            .input_devices()
+            .map_err(|e| AudioError::Device(e.to_string()))?
+            .find(|d| d.name().ok().as_deref() == Some(name))
+            .ok_or_else(|| AudioError::Device(format!("找不到量測麥克風：{name}")))?,
+        _ => host
+            .default_input_device()
+            .ok_or_else(|| AudioError::Device("找不到系統預設麥克風輸入".to_string()))?,
+    };
+
+    let out_dev = match output_device_name {
+        Some(name) if !name.is_empty() => host
+            .output_devices()
+            .map_err(|e| AudioError::Device(e.to_string()))?
+            .find(|d| d.name().ok().as_deref() == Some(name))
+            .ok_or_else(|| AudioError::Device(format!("找不到輸出裝置：{name}")))?,
+        _ => host
+            .default_output_device()
+            .ok_or_else(|| AudioError::Device("找不到系統預設音訊輸出".to_string()))?,
+    };
+
+    let in_cfg = in_dev
+        .default_input_config()
+        .map_err(|e| AudioError::Measurement(format!("無法取得麥克風規格：{e}")))?;
+    let out_cfg = out_dev
+        .default_output_config()
+        .map_err(|e| AudioError::Measurement(format!("無法取得輸出裝置規格：{e}")))?;
+
+    let in_ch = in_cfg.channels() as usize;
+    let out_ch = out_cfg.channels() as usize;
+    let mic_idx = mic_channel_index.min(in_ch.saturating_sub(1));
+    let out_start = output_channel_start.min(out_ch.saturating_sub(1));
+    let total_frames = play_l.len();
+
+    let recorded = Arc::new(Mutex::new(Vec::<f64>::with_capacity(total_frames + 8192)));
+    let rec_clone = Arc::clone(&recorded);
+    let in_stream_cfg: StreamConfig = in_cfg.clone().into();
+
+    let in_stream = match in_cfg.sample_format() {
+        SampleFormat::F32 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[f32], _| {
+                if let Ok(mut buf) = rec_clone.lock() {
+                    if buf.len() < total_frames + 4096 {
+                        for frame in data.chunks(in_ch.max(1)) {
+                            buf.push(frame.get(mic_idx).copied().unwrap_or(0.0) as f64);
+                        }
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        SampleFormat::I16 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[i16], _| {
+                let inv = 1.0 / 32768.0_f64;
+                if let Ok(mut buf) = rec_clone.lock() {
+                    if buf.len() < total_frames + 4096 {
+                        for frame in data.chunks(in_ch.max(1)) {
+                            buf.push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
+                        }
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        _ => {
+            return Err(AudioError::Measurement(
+                "麥克風取樣格式不支援（需 f32 或 i16）".to_string(),
+            ));
+        }
+    }
+    .map_err(|e| AudioError::Measurement(format!("建立量測錄音串流失敗：{e}")))?;
+
+    let play_l_owned = play_l.to_vec();
+    let play_r_owned = play_r.to_vec();
+    let mut play_pos = 0usize;
+    let out_stream_cfg: StreamConfig = out_cfg.clone().into();
+
+    let out_stream = match out_cfg.sample_format() {
+        SampleFormat::F32 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [f32], _| {
+                data.fill(0.0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l_owned.len() {
+                        if out_start < frame.len() {
+                            frame[out_start] = play_l_owned[play_pos] as f32;
+                        }
+                        if out_start + 1 < frame.len() {
+                            frame[out_start + 1] = play_r_owned[play_pos] as f32;
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        _ => {
+            return Err(AudioError::Measurement(
+                "量測輸出裝置格式不支援（需 f32）".to_string(),
+            ));
+        }
+    }
+    .map_err(|e| AudioError::Measurement(format!("建立量測播放串流失敗：{e}")))?;
+
+    in_stream
+        .play()
+        .map_err(|e| AudioError::Measurement(format!("啟動麥克風錄音失敗：{e}")))?;
+    out_stream
+        .play()
+        .map_err(|e| AudioError::Measurement(format!("啟動掃頻播放失敗：{e}")))?;
+
+    let wait_ms = ((total_frames as f64 / expected_sr.max(8000) as f64) * 1000.0).ceil() as u64 + 300;
+    thread::sleep(Duration::from_millis(wait_ms));
+
+    drop(out_stream);
+    drop(in_stream);
+
+    let mut out = recorded
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if out.len() < total_frames {
+        out.resize(total_frames, 0.0);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulated_multipoint_capture_and_verify_converges_cleanly() {
+        let profile = Profile::factory_diy_coaxial_monitor();
+        let req = SweepCaptureRequest {
+            mic_device_name: None,
+            mic_channel_index: 0,
+            output_device_name: None,
+            output_channel_start: 0,
+            sweep_channel: GeneratorChannel::Stereo,
+            ess_config: EssConfig {
+                sample_rate_hz: 48_000,
+                start_hz: 25.0,
+                end_hz: 18_000.0,
+                duration_s: 1.5,
+                level_dbfs: -12.0,
+                include_timing_chirp: false,
+            },
+            fdw_cycles: Some(15.0),
+            num_points: 3,
+            use_simulated_room: true,
+        };
+
+        // Baseline sweep (bypass CalibrationEq)
+        let mut base = profile.clone();
+        for n in &mut base.graph.nodes {
+            if matches!(n.kind, NodeKind::CalibrationEq { .. }) {
+                n.enabled = false;
+            }
+        }
+        let before = run_ess_capture(&req, Some(&base), None, SmoothingMode::Psychoacoustic).unwrap();
+        assert_eq!(before.points_averaged, 3);
+        assert_eq!(before.csd.times_ms.len(), 20);
+
+        let autoeq_cfg = AutoEqConfig {
+            sample_rate_hz: 48_000.0,
+            max_bands: 10,
+            min_freq_hz: 45.0,
+            max_freq_hz: 15_000.0,
+            target_curve: pcdsp_core::model::TargetCurve::Flat,
+            ..Default::default()
+        };
+        let verified = apply_autoeq_and_verify(
+            &base,
+            &before,
+            &autoeq_cfg,
+            &req,
+            None,
+            SmoothingMode::Psychoacoustic,
+        )
+        .unwrap();
+        assert!(!verified.after_capture.clipped_output);
+        assert!(
+            verified.rmse_after_db < verified.rmse_before_db * 0.65,
+            "verify RMSE should drop: {:.2} -> {:.2}",
+            verified.rmse_before_db,
+            verified.rmse_after_db
+        );
+    }
+
+    #[test]
+    fn simulated_dual_fft_snapshot_returns_valid_coherence() {
+        let tf = run_dual_fft_snapshot(48_000, 1.0, None, true, None, 0, None, 0).unwrap();
+        assert!(!tf.freqs_hz.is_empty());
+        let avg_coh: f64 = tf.coherence.iter().sum::<f64>() / tf.coherence.len() as f64;
+        assert!(avg_coh > 0.6, "expected strong coherence in clean room sim, got {avg_coh:.3}");
+    }
+}

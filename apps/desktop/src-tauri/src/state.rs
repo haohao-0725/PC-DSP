@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use pcdsp_audio::generator::GeneratorConfig;
+use pcdsp_audio::measurement::MeasurementCaptureResult;
 use pcdsp_audio::routing::LiveRoutingEngine;
 use pcdsp_core::codec::MicCalibration;
 use pcdsp_core::model::Profile;
@@ -15,6 +16,7 @@ pub struct AppStateInner {
     pub muted: bool,
     pub generator: GeneratorConfig,
     pub active_mic_cal: Option<MicCalibration>,
+    pub last_before_capture: Option<MeasurementCaptureResult>,
     pub sync_revision: u64,
     pub last_guard_decision: Option<SwitchGuardDecision>,
 }
@@ -48,6 +50,7 @@ impl AppState {
             muted: false,
             generator: GeneratorConfig::default(),
             active_mic_cal: None,
+            last_before_capture: None,
             sync_revision: 0,
             last_guard_decision: None,
         };

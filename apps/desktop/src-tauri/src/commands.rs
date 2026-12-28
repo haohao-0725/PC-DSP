@@ -3,12 +3,18 @@ use std::fs;
 use pcdsp_audio::{
     devices::{list_audio_inventory, AudioInventory},
     generator::GeneratorConfig,
+    measurement::{
+        apply_autoeq_and_verify, run_dual_fft_snapshot, run_ess_capture, CalibrationVerifyPayload,
+        MeasurementCaptureResult, SweepCaptureRequest,
+    },
     meter::TelemetrySnapshot,
     routing::{RoutingConfig, RoutingStatus},
 };
 use pcdsp_core::{
+    acoustic::{smooth_frequency_response, FrequencyResponse, SmoothingMode, TransferFunctionResult},
+    autoeq::{compute_autoeq, AutoEqConfig, AutoEqResult},
     codec::{export_generic_filter_txt, parse_generic_filter_txt, MicCalibration},
-    filter::eval_chain_curves,
+    filter::{eval_chain_curves, ChannelMask},
     log_freq_grid,
     model::{NodeKind, PhysicalWarning, Profile},
     safety::SwitchGuardDecision,
@@ -403,6 +409,129 @@ pub fn update_tray_preference(
 pub fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetrySnapshot, String> {
     let g = state.0.lock().map_err(|e| e.to_string())?;
     Ok(g.engine.telemetry())
+}
+
+#[tauri::command]
+pub fn run_calibration_sweep(
+    request: SweepCaptureRequest,
+    smoothing: SmoothingMode,
+    include_baseline_lt: bool,
+    state: State<'_, AppState>,
+) -> Result<MeasurementCaptureResult, String> {
+    let (base_profile, mic_cal) = {
+        let g = state.0.lock().map_err(|e| e.to_string())?;
+        let mut p = g.active_profile();
+        // During baseline sweep, bypass CalibrationEq & ToneEq so we measure raw speaker + optional LT
+        for n in &mut p.graph.nodes {
+            if matches!(n.kind, NodeKind::CalibrationEq { .. } | NodeKind::ToneEq { .. }) {
+                n.enabled = false;
+            }
+            if !include_baseline_lt && matches!(n.kind, NodeKind::LinkwitzTransform { .. }) {
+                n.enabled = false;
+            }
+        }
+        (p, g.active_mic_cal.clone())
+    };
+
+    let capture = run_ess_capture(&request, Some(&base_profile), mic_cal.as_ref(), smoothing)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut g) = state.0.lock() {
+        g.last_before_capture = Some(capture.clone());
+    }
+    Ok(capture)
+}
+
+#[tauri::command]
+pub fn resmooth_capture(
+    raw_fr: FrequencyResponse,
+    smoothing: SmoothingMode,
+) -> FrequencyResponse {
+    smooth_frequency_response(&raw_fr, smoothing)
+}
+
+#[tauri::command]
+pub fn compute_calibration_autoeq(
+    config: AutoEqConfig,
+    state: State<'_, AppState>,
+) -> Result<AutoEqResult, String> {
+    let before = {
+        let g = state.0.lock().map_err(|e| e.to_string())?;
+        g.last_before_capture
+            .clone()
+            .ok_or_else(|| "請先執行步驟 2 掃頻量測再計算 AutoEQ".to_string())?
+    };
+    compute_autoeq(&before.raw_fr, &config, ChannelMask::Stereo).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn apply_and_verify_calibration(
+    autoeq_config: AutoEqConfig,
+    verify_request: SweepCaptureRequest,
+    smoothing: SmoothingMode,
+    state: State<'_, AppState>,
+) -> Result<CalibrationVerifyPayload, String> {
+    let (active_profile, before, mic_cal) = {
+        let g = state.0.lock().map_err(|e| e.to_string())?;
+        let before = g
+            .last_before_capture
+            .clone()
+            .ok_or_else(|| "找不到校正前量測紀錄，請先掃頻".to_string())?;
+        (g.active_profile(), before, g.active_mic_cal.clone())
+    };
+
+    let payload = apply_autoeq_and_verify(
+        &active_profile,
+        &before,
+        &autoeq_config,
+        &verify_request,
+        mic_cal.as_ref(),
+        smoothing,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    let updated = payload.updated_profile.clone();
+    if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == updated.id) {
+        *slot = updated.clone();
+    }
+    let _ = g.engine.swap_profile(&active_profile, &updated);
+    save_workspace(&g.workspace)?;
+    g.sync_active_profile_file();
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn run_dual_fft_check(
+    use_simulated_room: bool,
+    mic_device_name: Option<String>,
+    mic_channel_index: usize,
+    output_device_name: Option<String>,
+    output_channel_start: usize,
+    apply_active_profile: bool,
+    state: State<'_, AppState>,
+) -> Result<TransferFunctionResult, String> {
+    let (sr, active) = {
+        let g = state.0.lock().map_err(|e| e.to_string())?;
+        (
+            g.engine.status().sample_rate_hz.max(44_100),
+            if apply_active_profile {
+                Some(g.active_profile())
+            } else {
+                None
+            },
+        )
+    };
+    run_dual_fft_snapshot(
+        sr,
+        1.2,
+        active.as_ref(),
+        use_simulated_room,
+        mic_device_name.as_deref(),
+        mic_channel_index,
+        output_device_name.as_deref(),
+        output_channel_start,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
