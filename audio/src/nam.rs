@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use pcdsp_core::db_to_linear;
 use serde::{Deserialize, Serialize};
@@ -7,6 +9,21 @@ use serde::{Deserialize, Serialize};
 use crate::AudioError;
 
 const NAM_TILE_FRAMES: usize = 256;
+
+fn hash_nam_json(json: &str) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in json.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (json.len(), h)
+}
+
+type PadCacheMap = HashMap<(usize, u64), (f64, bool)>;
+type GainCacheMap = HashMap<(usize, u64, i32), f64>;
+
+static NAM_PAD_CACHE: OnceLock<Mutex<PadCacheMap>> = OnceLock::new();
+static NAM_GAIN_CACHE: OnceLock<Mutex<GainCacheMap>> = OnceLock::new();
 
 /// Summary metadata extracted from a `.nam` (Neural Amp Modeler) file for UI inspection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,7 +34,9 @@ pub struct NamModelInfo {
     pub version: String,
     pub sample_rate_hz: Option<f64>,
     pub parameter_count: usize,
+    pub auto_input_pad_db: f64,
     pub auto_match_gain_db: f64,
+    pub polarity_inverted: bool,
 }
 
 /// Real open-source community `.nam` capture bundled directly into PC-DSP.
@@ -627,6 +646,14 @@ impl WaveNetModel {
         })
     }
 
+    fn receptive_field_samples(&self) -> usize {
+        self.arrays
+            .iter()
+            .flat_map(|a| a.layers.iter())
+            .map(|l| l.conv.pad)
+            .sum()
+    }
+
     /// Process a contiguous mono block (`n <= NAM_TILE_FRAMES`) with zero heap allocations.
     #[inline]
     fn process_tile(&mut self, input: &[f32], output: &mut [f32]) {
@@ -828,6 +855,24 @@ impl NamMonoCore {
             Self::Lstm(m) => m.process_tile(input, output),
         }
     }
+
+    fn warmup_tiles(&self) -> usize {
+        match self {
+            Self::WaveNet(m) => m.receptive_field_samples().div_ceil(NAM_TILE_FRAMES).clamp(2, 18),
+            Self::Lstm(_) => 4,
+        }
+    }
+}
+
+/// Transparent soft-knee safety ceiling for wet tube output (`y == x` bit-for-bit below -0.54 dBFS).
+#[inline(always)]
+fn soft_limit_wet(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= 0.94 {
+        x
+    } else {
+        x.signum() * (0.94 + 0.055 * ((ax - 0.94) / 0.055).tanh())
+    }
 }
 
 /// Real-time zero-allocation stereo `.nam` (Neural Amp Modeler) inference processor.
@@ -836,6 +881,7 @@ pub struct NamStereoProcessor {
     right: NamMonoCore,
     drive_linear: f32,
     trim_linear: f64,
+    polarity_sign: f64,
     wet_dry: f64,
     oversample_2x: bool,
     prev_in_l: f32,
@@ -853,45 +899,188 @@ pub struct NamStereoProcessor {
 }
 
 impl NamStereoProcessor {
-    /// Measure unity RMS loudness offset on a temporary clone (runs off audio thread at load time).
-    fn measure_auto_match_gain_db(core: &NamMonoCore, drive_linear: f32) -> f64 {
+    /// Probe a periodic sine tone on a fresh model clone (runs off audio thread at load time).
+    /// Flushes the full causal WaveNet receptive field before measuring exact integer cycles.
+    /// Returns `(thd_pct, rms_gain_db, peak_out, polarity_corr)`.
+    fn probe_sine_metrics(core: &NamMonoCore, amp_f32: f32, bin_k: usize) -> (f64, f64, f64, f64) {
+        const MEAS_TILES: usize = 4; // 1024 frames exact integer cycles
+        const N: usize = MEAS_TILES * NAM_TILE_FRAMES;
+
+        let warmup_tiles = core.warmup_tiles();
         let mut probe = core.clone();
-        let amp = 0.125_f32;
         let mut inp = [0.0_f32; NAM_TILE_FRAMES];
         let mut out = [0.0_f32; NAM_TILE_FRAMES];
-        let mut dc_x = 0.0_f64;
-        let mut dc_y = 0.0_f64;
-        let mut in_sq = 0.0_f64;
-        let mut out_sq = 0.0_f64;
+        let mut xs = [0.0_f64; N];
+        let mut ys = [0.0_f64; N];
 
-        // 2 warmup tiles (512 samples) + 4 measurement tiles (1024 samples)
-        for blk in 0..6 {
+        let omega = 2.0 * std::f64::consts::PI * (bin_k as f64) / (N as f64);
+        let mut meas_pos = 0usize;
+
+        for blk in 0..(warmup_tiles + MEAS_TILES) {
             for (t, dst) in inp.iter_mut().enumerate() {
                 let idx = blk * NAM_TILE_FRAMES + t;
-                *dst = amp
-                    * drive_linear
-                    * (2.0 * std::f32::consts::PI * 440.0 * idx as f32 / 48_000.0).sin();
-            }
-            probe.process_tile(&inp, &mut out);
-            for (t, &y_f32) in out.iter().enumerate() {
-                let y = y_f32 as f64;
-                let ac = y - dc_x + 0.999 * dc_y;
-                dc_x = y;
-                dc_y = ac;
-                if blk >= 2 && ac.is_finite() {
-                    let x_raw = (inp[t] / drive_linear.max(1e-6)) as f64;
-                    in_sq += x_raw * x_raw;
-                    out_sq += ac * ac;
+                let s = (omega * idx as f64).sin();
+                *dst = (amp_f32 as f64 * s) as f32;
+                if blk >= warmup_tiles {
+                    xs[meas_pos + t] = amp_f32 as f64 * s;
                 }
             }
+            probe.process_tile(&inp, &mut out);
+            if blk >= warmup_tiles {
+                for t in 0..NAM_TILE_FRAMES {
+                    let v = out[t] as f64;
+                    ys[meas_pos + t] = if v.is_finite() { v } else { 0.0 };
+                }
+                meas_pos += NAM_TILE_FRAMES;
+            }
         }
-        let in_rms = (in_sq / 1024.0).sqrt();
-        let out_rms = (out_sq / 1024.0).sqrt();
-        if out_rms > 1e-6 && in_rms > 1e-6 {
-            (20.0 * (in_rms / out_rms).log10()).clamp(-24.0, 24.0)
+
+        // Remove DC offset cleanly over exact integer cycles
+        let mean_y: f64 = ys.iter().sum::<f64>() / (N as f64);
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        let mut dot_xy = 0.0_f64;
+        let mut peak_y = 0.0_f64;
+        for i in 0..N {
+            let x = xs[i];
+            let y = ys[i] - mean_y;
+            ys[i] = y;
+            in_sq += x * x;
+            out_sq += y * y;
+            dot_xy += x * y;
+            peak_y = peak_y.max(y.abs());
+        }
+
+        let in_rms = (in_sq / N as f64).sqrt().max(1e-12);
+        let out_rms = (out_sq / N as f64).sqrt();
+        let rms_gain_db = 20.0 * (out_rms.max(1e-12) / in_rms).log10();
+        let polarity_corr = dot_xy / (in_sq.sqrt() * out_sq.sqrt() + 1e-12);
+
+        // Exact orthogonal harmonic DFT at bin_k * h (h = 1..=7)
+        let mut mag_sq = [0.0_f64; 8];
+        for (h_idx, slot) in mag_sq.iter_mut().enumerate().skip(1) {
+            let k = bin_k * h_idx;
+            if k >= N / 2 {
+                continue;
+            }
+            let w_h = 2.0 * std::f64::consts::PI * (k as f64) / (N as f64);
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &y) in ys.iter().enumerate() {
+                let ang = w_h * i as f64;
+                re += y * ang.cos();
+                im -= y * ang.sin();
+            }
+            *slot = re * re + im * im;
+        }
+        let fund = mag_sq[1].sqrt().max(1e-12);
+        let harm_sq: f64 = mag_sq[2..].iter().sum();
+        let thd_pct = 100.0 * harm_sq.sqrt() / fund;
+
+        (thd_pct, rms_gain_db, peak_y, polarity_corr)
+    }
+
+    /// 3-stage Hi-Fi Studio Auto-Calibration for full-scale commercial music playback:
+    /// 1. Finds the model's linear Hi-Fi sweet-spot input headroom pad (`THD <= 2.2%` at `-1 dBFS` peak)
+    ///    so guitar-calibrated `.nam` captures produce warm even harmonics instead of hard overdrive breakup.
+    /// 2. Detects & corrects 180-degree phase inversion so parallel Dry/Wet mixing stays phase-coherent.
+    /// 3. Measures broadband (141 Hz / 469 Hz @ -1 dBFS, 6 kHz @ -12 dBFS realistic music spectral mask)
+    ///    RMS unity + peak-safe ceiling so treble Bright Caps preserve unity loudness without clipping cymbals.
+    ///
+    /// Runs strictly off the real-time audio thread at model load time and memoizes results by model
+    /// fingerprint so EQ edits, Wet/Dry adjustments, and profile switches recompile instantaneously.
+    fn calibrate_hifi_studio(
+        core: &NamMonoCore,
+        model_key: (usize, u64),
+        user_drive_db: f64,
+    ) -> (f64, f64, bool) {
+        const BASS_BIN: usize = 3; // 140.625 Hz @ 48 kHz (exact integer cycles in 1024)
+        const MID_BIN: usize = 10; // 468.75 Hz @ 48 kHz
+        const TREBLE_BIN: usize = 128; // 6000.0 Hz @ 48 kHz
+        const HOT_MUSIC_PEAK_DB: f64 = -1.0;
+        const TREBLE_MUSIC_MASK_DB: f64 = -12.0; // Mastered music 6 kHz cymbal headroom envelope
+        const TARGET_HIFI_THD_PCT: f64 = 2.2;
+
+        let drive_key = (user_drive_db * 10.0).round() as i32;
+        let pad_cache = NAM_PAD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let gain_cache = NAM_GAIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        // Stage 1 + 2 (model-intrinsic): Coarse-to-fine pad sweep (-9 .. -45 dB) & polarity detection
+        let cached_pad = pad_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&model_key).copied());
+        let (chosen_pad_db, polarity_inverted) = if let Some(cached) = cached_pad {
+            cached
         } else {
-            0.0
-        }
+            let mut best_pad = -9.0_f64;
+            let mut best_thd = f64::INFINITY;
+            let mut best_corr = 1.0_f64;
+            let mut hit_clean: Option<(f64, f64)> = None;
+
+            for step in 0..=6 {
+                let candidate_db = -9.0 - (step as f64) * 6.0;
+                let amp = db_to_linear(HOT_MUSIC_PEAK_DB + candidate_db) as f32;
+                let (thd_pct, _, _, corr) = Self::probe_sine_metrics(core, amp, MID_BIN);
+                if thd_pct < best_thd {
+                    best_thd = thd_pct;
+                    best_pad = candidate_db;
+                    best_corr = corr;
+                }
+                if thd_pct <= TARGET_HIFI_THD_PCT {
+                    // Refine one +3 dB step higher if we aren't already at -9 dB
+                    if step > 0 {
+                        let refined_db = candidate_db + 3.0;
+                        let r_amp = db_to_linear(HOT_MUSIC_PEAK_DB + refined_db) as f32;
+                        let (r_thd, _, _, r_corr) = Self::probe_sine_metrics(core, r_amp, MID_BIN);
+                        if r_thd <= TARGET_HIFI_THD_PCT {
+                            hit_clean = Some((refined_db, r_corr));
+                            break;
+                        }
+                    }
+                    hit_clean = Some((candidate_db, corr));
+                    break;
+                }
+            }
+
+            let (pad, corr_at_pad) = hit_clean.unwrap_or((best_pad, best_corr));
+            let inverted = corr_at_pad < -0.05;
+            if let Ok(mut g) = pad_cache.lock() {
+                g.insert(model_key, (pad, inverted));
+            }
+            (pad, inverted)
+        };
+
+        // Stage 3 (drive-dependent): Broadband RMS unity + music-weighted peak-safe cap
+        let full_key = (model_key.0, model_key.1, drive_key);
+        let cached_gain = gain_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&full_key).copied());
+        let auto_match_gain_db = if let Some(cached) = cached_gain {
+            cached
+        } else {
+            let eff_in_db = chosen_pad_db + user_drive_db;
+            let hot_amp = db_to_linear(HOT_MUSIC_PEAK_DB + eff_in_db) as f32;
+            let treble_amp = db_to_linear(TREBLE_MUSIC_MASK_DB + eff_in_db) as f32;
+            let hot_ref_peak = db_to_linear(HOT_MUSIC_PEAK_DB);
+
+            let (_, mid_gain_db, pk_mid, _) = Self::probe_sine_metrics(core, hot_amp, MID_BIN);
+            let (_, _, pk_bass, _) = Self::probe_sine_metrics(core, hot_amp, BASS_BIN);
+            let (_, _, pk_treble, _) = Self::probe_sine_metrics(core, treble_amp, TREBLE_BIN);
+
+            let rms_unity_db = -(eff_in_db + mid_gain_db);
+            let max_peak = pk_mid.max(pk_bass).max(pk_treble).max(1e-9);
+            let peak_safe_cap_db = 20.0 * (hot_ref_peak / max_peak).log10();
+
+            let gain_db = rms_unity_db.min(peak_safe_cap_db).clamp(-48.0, 48.0);
+            if let Ok(mut g) = gain_cache.lock() {
+                g.insert(full_key, gain_db);
+            }
+            gain_db
+        };
+
+        (chosen_pad_db, auto_match_gain_db, polarity_inverted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -925,12 +1114,14 @@ impl NamStereoProcessor {
             }
         };
 
-        let drive_linear = db_to_linear(input_drive_db) as f32;
-        let auto_match_gain_db = if auto_loudness_match {
-            Self::measure_auto_match_gain_db(&core, drive_linear)
+        let model_key = hash_nam_json(json);
+        let (auto_input_pad_db, auto_match_gain_db, polarity_inverted) = if auto_loudness_match {
+            Self::calibrate_hifi_studio(&core, model_key, input_drive_db)
         } else {
-            0.0
+            (0.0, 0.0, false)
         };
+        let drive_linear = db_to_linear(input_drive_db + auto_input_pad_db) as f32;
+        let polarity_sign = if polarity_inverted { -1.0 } else { 1.0 };
 
         let info = NamModelInfo {
             file_name: file_name.into(),
@@ -938,7 +1129,9 @@ impl NamStereoProcessor {
             version: raw.version,
             sample_rate_hz: raw.sample_rate,
             parameter_count: raw.weights.len(),
+            auto_input_pad_db,
             auto_match_gain_db,
+            polarity_inverted,
         };
 
         Ok(Self {
@@ -946,6 +1139,7 @@ impl NamStereoProcessor {
             left: core,
             drive_linear,
             trim_linear: db_to_linear(output_trim_db + auto_match_gain_db),
+            polarity_sign,
             wet_dry: wet_dry.clamp(0.0, 1.0),
             oversample_2x: oversampling >= 2,
             prev_in_l: 0.0,
@@ -1019,7 +1213,7 @@ impl NamStereoProcessor {
             NAM_TILE_FRAMES
         };
         let drive = self.drive_linear;
-        let trim = self.trim_linear;
+        let trim = self.trim_linear * self.polarity_sign;
         let w = self.wet_dry;
         let d = 1.0 - w;
 
@@ -1060,8 +1254,8 @@ impl NamStereoProcessor {
                     }
                     self.dc_x_r = wr_raw;
                     self.dc_y_r = wr;
-                    out_l[off + i] = in_l[off + i] * d + wl * w;
-                    out_r[off + i] = in_r[off + i] * d + wr * w;
+                    out_l[off + i] = in_l[off + i] * d + soft_limit_wet(wl) * w;
+                    out_r[off + i] = in_r[off + i] * d + soft_limit_wet(wr) * w;
                 }
             } else {
                 for i in 0..n {
@@ -1088,8 +1282,8 @@ impl NamStereoProcessor {
                     }
                     self.dc_x_r = wr_raw;
                     self.dc_y_r = wr;
-                    out_l[off + i] = in_l[off + i] * d + wl * w;
-                    out_r[off + i] = in_r[off + i] * d + wr * w;
+                    out_l[off + i] = in_l[off + i] * d + soft_limit_wet(wl) * w;
+                    out_r[off + i] = in_r[off + i] * d + soft_limit_wet(wr) * w;
                 }
             }
             off += n;
@@ -1228,11 +1422,8 @@ mod tests {
     fn bundled_real_community_nam_models_parse_and_process_cleanly() {
         let list = list_bundled_nam_models();
         assert_eq!(list.len(), 6);
-        let inp: Vec<f64> = (0..512)
-            .map(|i| 0.18 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin())
-            .collect();
-        let mut out_l = vec![0.0; 512];
-        let mut out_r = vec![0.0; 512];
+        let n = 5120usize; // 4096-frame full WaveNet receptive field warmup + 1024-frame exact measurement
+        let hot_amp = db_to_linear(-1.0); // Full-scale mastered music peak (-1 dBFS)
 
         for model in list {
             let mut proc = NamStereoProcessor::from_file(
@@ -1246,10 +1437,76 @@ mod tests {
             .expect("bundled real .nam should parse");
             assert_eq!(proc.info.architecture, "WaveNet");
             assert_eq!(proc.info.parameter_count, model.parameter_count);
-            proc.process_block(&inp, &inp, &mut out_l, &mut out_r);
-            assert!(out_l.iter().all(|v| v.is_finite()));
-            let energy: f64 = out_l.iter().map(|v| v * v).sum();
-            assert!(energy > 1e-6, "bundled model {} produced silence", model.uri);
+
+            // Verify steady-state THD and unity gain at 468.75 Hz (-1 dBFS peak)
+            let mid_bin = 10usize;
+            let omega = 2.0 * std::f64::consts::PI * (mid_bin as f64) / 1024.0;
+            let mid_in: Vec<f64> = (0..n).map(|i| hot_amp * (omega * i as f64).sin()).collect();
+            let mut mid_out_l = vec![0.0; n];
+            let mut mid_out_r = vec![0.0; n];
+            proc.process_block(&mid_in, &mid_in, &mut mid_out_l, &mut mid_out_r);
+            let tail = &mid_out_l[4096..];
+            let mean: f64 = tail.iter().sum::<f64>() / tail.len() as f64;
+            let mut mag_sq = [0.0_f64; 8];
+            for (h, slot) in mag_sq.iter_mut().enumerate().skip(1) {
+                let w_h = 2.0 * std::f64::consts::PI * ((mid_bin * h) as f64) / 1024.0;
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &v) in tail.iter().enumerate() {
+                    let y = v - mean;
+                    re += y * (w_h * i as f64).cos();
+                    im -= y * (w_h * i as f64).sin();
+                }
+                *slot = re * re + im * im;
+            }
+            let thd_pct = 100.0 * mag_sq[2..].iter().sum::<f64>().sqrt() / mag_sq[1].sqrt().max(1e-12);
+            let out_rms = (tail.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+            let in_rms = hot_amp / std::f64::consts::SQRT_2;
+            let gain_err_db = 20.0 * (out_rms / in_rms).log10();
+            let pk_mid = tail.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+
+            eprintln!(
+                "[NAM Hi-Fi Cal] {:34} pad={:+3.0} dB | makeup={:+5.1} dB | inv={:<5} | -1dBFS THD={:4.2}% | gain={:+5.2} dB | pk={:.3}",
+                proc.info.file_name,
+                proc.info.auto_input_pad_db,
+                proc.info.auto_match_gain_db,
+                proc.info.polarity_inverted,
+                thd_pct,
+                gain_err_db,
+                pk_mid
+            );
+
+            assert!(
+                thd_pct <= 3.0,
+                "bundled model {} distorted at -1 dBFS: THD={thd_pct:.2}%",
+                model.uri
+            );
+            assert!(
+                pk_mid <= 0.996,
+                "bundled model {} clipped at mid freq: peak={pk_mid:.3}",
+                model.uri
+            );
+
+            // Also verify Bass (140.6 Hz @ -1 dBFS) and Bright Treble (6 kHz @ -1 dBFS synthetic stress) never clip
+            for &freq_hz in &[140.625_f64, 6000.0_f64] {
+                let inp: Vec<f64> = (0..n)
+                    .map(|i| hot_amp * (2.0 * std::f64::consts::PI * freq_hz * i as f64 / 48_000.0).sin())
+                    .collect();
+                let mut out_l = vec![0.0; n];
+                let mut out_r = vec![0.0; n];
+                proc.process_block(&inp, &inp, &mut out_l, &mut out_r);
+                assert!(out_l.iter().all(|v| v.is_finite()));
+
+                let seg = &out_l[4096..];
+                let pk = seg.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+                assert!(
+                    pk <= 0.996,
+                    "bundled model {} clipped at {} Hz: peak={pk:.3}",
+                    model.uri,
+                    freq_hz
+                );
+                let energy: f64 = seg.iter().map(|v| v * v).sum();
+                assert!(energy > 1e-4, "bundled model {} produced silence", model.uri);
+            }
         }
     }
 }

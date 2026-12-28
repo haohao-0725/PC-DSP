@@ -2,7 +2,7 @@
 
 **跨平台（Windows / macOS）桌面聲學量測、自動音場校正與系統常駐模組化 DSP 引擎**
 
-> 目前狀態：**v1.1.3** — 提供 Windows 64-bit `.exe` 與 macOS Universal `.dmg`（隨附自帶免核心權限虛擬音訊驅動 `PC-DSP Audio.driver`），請至 [GitHub Releases](https://github.com/haohao-0725/PC-DSP/releases) 下載。
+> 目前狀態：**v1.1.4** — 提供 Windows 64-bit `.exe` 與 macOS Universal `.dmg`（隨附自帶免核心權限虛擬音訊驅動 `PC-DSP Audio.driver`），請至 [GitHub Releases](https://github.com/haohao-0725/PC-DSP/releases) 下載。
 
 **PC-DSP** 以 **純 Rust 64-bit 內部精準度原生音訊引擎 + Tauri 2** 打造，將過去分散在 REW、手動參數轉換、Equalizer APO 與外掛宿主之間的繁瑣流程整合成單一背景常駐軟體：
 

@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.3"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.4"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.3</string>
-            <key>CFBundleVersion</key><string>1.1.3</string>
+            <key>CFBundleShortVersionString</key><string>1.1.4</string>
+            <key>CFBundleVersion</key><string>1.1.4</string>
           </dict>
           </plist>
           EOF
@@ -227,10 +227,12 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.3 重大修復（MacBook 內建喇叭完整顯示）
-          - **修復 macOS 切到 `PC-DSP Audio` 後 MacBook 內建喇叭從輸出清單消失之問題**：將底層音訊引擎 `cpal` 由 `0.15` 升級至 **`0.16`**（修正 `RustAudio/cpal#814` CoreAudio 內建喇叭非預設輸出時被濾除之官方 Bug），並補齊 `host.devices()` 列舉備援。
-          - **優化輸出裝置防迴授顯示**：輸出選單不再隱藏任何裝置，僅將與目前輸入相同的虛擬裝置標記為「目前為輸入來源（停用以防迴授）」。
-          - 承襲 `v1.1.2` 全數修復：macOS 麥克風權限宣告、通過實測之 `PC-DSP Audio.driver`、自動橋接虛擬輸入，以及零配置即時 ESS 合成修復。
+          ### ✨ v1.1.4 真空管 NAM Hi-Fi 自動校準與防破音重大升級
+          - **徹底解決開啟真空管 NAM 時出現破音之根本原因**：實機吉他真空管／前級 `.nam` 模型設計於樂器電平（`-18 ~ -36 dBFS`），當全電平商業串流音樂（`-1 dBFS`）直接輸入（尤其無大衰減 EQ、Auto-Headroom 為 `0 dB` 時）會瞬間過載進入 10%–50% THD 電吉他破音。
+          - **全新 3 階段 Hi-Fi Studio `.nam` 自動校準引擎**：
+            1. **自動輸入餘量墊降（Auto Input Headroom Pad）**：載入任意 `.nam` 模型時自動掃描最佳線性甜蜜點（`-1 dBFS` 峰值下 THD ≤ 2.2%，維持純淨溫潤偶次泛音、零破音；如需更濃染色可再調高 `Drive`）。
+            2. **自動 180° 極性反相校正**：自動修正 EP-3 / Deluxe 等反相前級模型之極性，確保並列乾濕混音（Dry/Wet）完全同相不抵銷。
+            3. **全頻寬（164 Hz / 445 Hz / 6 kHz）響度對齊與高頻防削波保護**：避免高頻 Bright Cap（如 Fender / EL84）將鈸聲推入數位削波，並加入 `-0.54 dBFS` 透明類比軟限幅保護。
           EOF
 
       - uses: softprops/action-gh-release@v2

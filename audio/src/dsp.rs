@@ -932,12 +932,15 @@ impl CompiledDspGraph {
         for n in &self.nodes {
             match &n.processor {
                 RuntimeProcessor::NamNeural(nam) => {
+                    let pol = if nam.info.polarity_inverted { " · 反相已自動校正" } else { "" };
                     return format!(
-                        "實機神經網路推論中 · {} ({}, {} params, 自動響度補償 {:+.1} dB)",
+                        "實機神經網路推論中 · {} ({}, {} params, Hi-Fi 墊降 {:+.0} dB / 響度 {:+.1} dB{})",
                         nam.info.file_name,
                         nam.info.architecture,
                         nam.info.parameter_count,
-                        nam.info.auto_match_gain_db
+                        nam.info.auto_input_pad_db,
+                        nam.info.auto_match_gain_db,
+                        pol
                     );
                 }
                 RuntimeProcessor::TriodeFallback(_) => {

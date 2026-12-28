@@ -861,7 +861,7 @@ export function NamTubeVisualEditor({
                 checked={kind.autoLoudnessMatch}
                 onChange={(e) => onChange({ ...kind, autoLoudnessMatch: e.target.checked })}
               />
-              <span>自動響度對齊（開關真空管不忽大忽小）</span>
+              <span>Hi-Fi 自動校準與響度對齊（防破音＋自動反相校正）</span>
             </label>
             <div className="flex items-center gap-1.5">
               <span className="text-[#a0a8b4]">超取樣：</span>

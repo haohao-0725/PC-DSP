@@ -465,7 +465,9 @@ export interface NamModelInfo {
   version: string;
   sampleRateHz: number | null;
   parameterCount: number;
+  autoInputPadDb: number;
   autoMatchGainDb: number;
+  polarityInverted: boolean;
 }
 
 export interface BundledNamModel {

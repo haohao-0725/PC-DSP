@@ -146,7 +146,7 @@ static PLUGIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     url: c"https://github.com/haohao-0725/PC-DSP".as_ptr(),
     manual_url: c"https://github.com/haohao-0725/PC-DSP".as_ptr(),
     support_url: c"https://github.com/haohao-0725/PC-DSP/issues".as_ptr(),
-    version: c"1.1.3".as_ptr(),
+    version: c"1.1.4".as_ptr(),
     description: c"64-bit room/headphone calibration monitor bridge synced with PC-DSP (auto-bypass on offline render)".as_ptr(),
     features: FEATURES.0.as_ptr(),
 };
