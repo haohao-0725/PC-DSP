@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { RotateCcw, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
+import { AlertTriangle, RotateCcw, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import type { TelemetrySnapshot } from '../lib/types';
 
 interface MeterRackProps {
@@ -9,6 +9,7 @@ interface MeterRackProps {
   muted: boolean;
   onMasterGainChange: (db: number) => void;
   onToggleMute: () => void;
+  onResetXruns: () => void;
 }
 
 function dbToPercent(db: number): number {
@@ -22,14 +23,10 @@ function meterColor(db: number): string {
   return '#34c77b';
 }
 
-/**
- * Musical piecewise studio fader mapping (`-60..+6 dB` <-> `0..1`):
- * Gives fine resolution around 0 dB while aligning EVERY tick label pixel-accurately with the thumb.
- */
 function faderDbToNorm(db: number): number {
   const v = Math.max(-60, Math.min(6, db));
   if (v <= -24) return ((v + 60) / 36) * 0.34;
-  if (v <= 0) return 0.34 + ((v + 24) / 24) * 0.48; // 0 dB sits exactly at 82%
+  if (v <= 0) return 0.34 + ((v + 24) / 24) * 0.48; // 0 dB sits strictly at 82%
   return 0.82 + (v / 6) * 0.18;
 }
 
@@ -55,7 +52,7 @@ function VerticalBar({ label, db }: { label: string; db: number }) {
   const pct = dbToPercent(db);
   return (
     <div className="flex flex-col items-center gap-1 flex-1">
-      <div className="w-3.5 h-36 bg-[#0d0f12] rounded-sm border border-[rgba(236,239,244,0.08)] relative overflow-hidden">
+      <div className="w-4 h-36 bg-[#0d0f12] rounded-sm border border-[rgba(236,239,244,0.08)] relative overflow-hidden">
         <div
           className="absolute bottom-0 left-0 right-0 transition-[height] duration-75"
           style={{
@@ -67,7 +64,7 @@ function VerticalBar({ label, db }: { label: string; db: number }) {
         <div className="absolute left-0 right-0 bottom-[80%] h-px bg-[rgba(236,239,244,0.12)]" />
         <div className="absolute left-0 right-0 bottom-[60%] h-px bg-[rgba(236,239,244,0.08)]" />
       </div>
-      <span className="text-[10px] font-mono-num text-[#737c8a]">{label}</span>
+      <span className="text-[11px] font-mono-num text-[#a0a8b4]">{label}</span>
     </div>
   );
 }
@@ -79,11 +76,19 @@ export function MeterRack({
   muted,
   onMasterGainChange,
   onToggleMute,
+  onResetXruns,
 }: MeterRackProps) {
   const faderTrackRef = useRef<HTMLDivElement | null>(null);
   const fmtDb = (v: number) => (v <= -99 ? '-∞' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
 
   const thumbNorm = faderDbToNorm(masterGainDb);
+  const cpuPct = Math.min(100, telemetry.dspCpuLoadPct);
+  const cpuColor =
+    telemetry.cpuOverload || cpuPct >= 80
+      ? '#e5484d'
+      : cpuPct >= 50
+        ? '#eab308'
+        : '#34c77b';
 
   const updateFromClientX = (clientX: number) => {
     const el = faderTrackRef.current;
@@ -94,13 +99,13 @@ export function MeterRack({
   };
 
   return (
-    <aside className="w-52 shrink-0 bg-[#14171c] border-l border-[rgba(236,239,244,0.08)] p-3 flex flex-col justify-between gap-3 select-none overflow-y-auto">
-      {/* Top: Peak / True Peak / LUFS Meters */}
+    <aside className="w-56 shrink-0 bg-[#14171c] border-l border-[rgba(236,239,244,0.08)] p-3 flex flex-col justify-between gap-3 select-none overflow-y-auto">
+      {/* Top: Peak / True Peak / LUFS Meters + Performance Diagnostics */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[#a0a8b4]">即時電平與動態監控</span>
+          <span className="text-xs font-medium text-[#a0a8b4]">即時電平與效能監控</span>
           {telemetry.clippingDetected && (
-            <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-[#e5484d]/20 text-[#e5484d] border border-[#e5484d]/40">
+            <span className="text-[11px] font-mono-num px-1.5 py-0.5 rounded bg-[#e5484d]/20 text-[#e5484d] border border-[#e5484d]/40">
               CLIP
             </span>
           )}
@@ -115,9 +120,9 @@ export function MeterRack({
             <VerticalBar label="Out R" db={telemetry.outputPeakRDb} />
           </div>
 
-          <div className="mt-2.5 pt-2 border-t border-[rgba(236,239,244,0.07)] grid grid-cols-2 gap-1.5 text-[11px]">
+          <div className="mt-2.5 pt-2 border-t border-[rgba(236,239,244,0.07)] grid grid-cols-2 gap-1.5 text-xs">
             <div>
-              <div className="text-[#737c8a] text-[10px]">True Peak</div>
+              <div className="text-[#737c8a] text-[11px]">True Peak</div>
               <div
                 className={`font-mono-num font-medium ${
                   telemetry.truePeakDbtp > -1.0 ? 'text-[#e5484d]' : 'text-[#eceff4]'
@@ -127,10 +132,10 @@ export function MeterRack({
               </div>
             </div>
             <div>
-              <div className="text-[#737c8a] text-[10px]">LUFS (M / S)</div>
+              <div className="text-[#737c8a] text-[11px]">LUFS (M/S)</div>
               <div className="font-mono-num text-[#eceff4]">
                 {telemetry.momentaryLufs <= -69 ? '--' : telemetry.momentaryLufs.toFixed(1)}
-                <span className="text-[#737c8a]"> / </span>
+                <span className="text-[#737c8a]">/</span>
                 {telemetry.shortTermLufs <= -69 ? '--' : telemetry.shortTermLufs.toFixed(1)}
               </div>
             </div>
@@ -138,7 +143,7 @@ export function MeterRack({
         </div>
 
         {/* Gain Reduction & Headroom Telemetry */}
-        <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2 text-[11px]">
+        <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2 text-xs">
           <div className="flex items-center justify-between">
             <span className="text-[#a0a8b4]">Auto-Headroom</span>
             <span className="font-mono-num text-[#38bdf8] font-medium">
@@ -169,12 +174,53 @@ export function MeterRack({
             </div>
           )}
         </div>
+
+        {/* Real-Time Audio Thread Performance & NAM Verification Card */}
+        <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-[#a0a8b4]">即時 DSP 負載</span>
+            <span className="font-mono-num font-medium" style={{ color: cpuColor }}>
+              {telemetry.dspCpuLoadPct.toFixed(1)}%
+            </span>
+          </div>
+          <div className="h-1.5 rounded-full bg-[#0d0f12] overflow-hidden">
+            <div
+              className="h-full transition-[width] duration-150"
+              style={{ width: `${cpuPct}%`, backgroundColor: cpuColor }}
+            />
+          </div>
+
+          {telemetry.xruns > 0 ? (
+            <div className="pt-1 space-y-1">
+              <div className="flex items-center justify-between text-[#fca5a5] text-[11px]">
+                <span className="flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#e5484d]" />
+                  斷音 Xrun: {telemetry.xruns}
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetXruns}
+                  className="text-[11px] underline hover:text-white cursor-pointer"
+                >
+                  歸零
+                </button>
+              </div>
+              <div className="text-[11px] text-[#a0a8b4] leading-snug">
+                逾時 {telemetry.callbackOverruns} · 欠載 {telemetry.bufferUnderruns}。若 CPU 滿載建議調大緩衝區或選 Feather NAM。
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11px] text-[#737c8a] font-mono-num">
+              音訊執行緒穩定 · Xrun 0
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Bottom: Calibrated Master Volume Fader (Exact Tick Alignment) + Single Mute Button */}
-      <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2">
+      <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2.5">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[#a0a8b4]">主輸出微調</span>
+          <span className="text-xs font-medium text-[#a0a8b4]">主輸出微調</span>
           <div className="flex items-center gap-1">
             <span className="font-mono-num text-xs font-medium text-[#eceff4]">
               {muted ? 'MUTE' : `${masterGainDb >= 0 ? '+' : ''}${masterGainDb.toFixed(1)} dB`}
@@ -185,13 +231,12 @@ export function MeterRack({
               title="重設為 0.0 dB Unity"
               className="p-0.5 rounded hover:bg-[#20242b] text-[#737c8a] hover:text-[#eceff4] cursor-pointer"
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
-        {/* Precision custom horizontal studio fader so 0 dB tick & thumb align pixel-perfectly */}
-        <div className="px-1.5 pt-1 pb-4">
+        <div className="px-1.5 pt-1 pb-5">
           <div
             ref={faderTrackRef}
             role="slider"
@@ -221,7 +266,6 @@ export function MeterRack({
             }}
             className="relative h-5 flex items-center cursor-ew-resize"
           >
-            {/* Track background */}
             <div className="w-full h-1.5 rounded-full bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
               <div
                 className="h-full bg-[#38bdf8]"
@@ -229,7 +273,6 @@ export function MeterRack({
               />
             </div>
 
-            {/* Tick marks and aligned labels */}
             {FADER_TICKS.map((t) => {
               const p = faderDbToNorm(t.db) * 100;
               return (
@@ -244,7 +287,7 @@ export function MeterRack({
                     }`}
                   />
                   <span
-                    className={`font-mono-num text-[9px] leading-none mt-0.5 ${
+                    className={`font-mono-num text-[10px] leading-none mt-1 ${
                       t.highlight ? 'text-[#38bdf8] font-semibold' : 'text-[#737c8a]'
                     }`}
                   >
@@ -254,10 +297,9 @@ export function MeterRack({
               );
             })}
 
-            {/* Machined thumb centered strictly at thumbNorm * 100% */}
             <div
               style={{ left: `${thumbNorm * 100}%` }}
-              className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#eceff4] border-2 border-[#38bdf8] shadow"
+              className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#eceff4] border-2 border-[#38bdf8] shadow"
             />
           </div>
         </div>
@@ -266,13 +308,13 @@ export function MeterRack({
           type="button"
           onClick={onToggleMute}
           title="靜音主輸出 (快捷鍵 M)"
-          className={`w-full py-1.5 rounded text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
+          className={`w-full py-2 rounded text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
             muted
               ? 'bg-[#e5484d]/20 border-[#e5484d]/50 text-[#e5484d]'
               : 'bg-[#20242b] border-[rgba(236,239,244,0.1)] text-[#eceff4] hover:border-[rgba(236,239,244,0.22)]'
           }`}
         >
-          {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           <span>{muted ? '解除靜音' : '靜音主輸出'}</span>
           <span className="dsp-keycap">M</span>
         </button>

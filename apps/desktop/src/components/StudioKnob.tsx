@@ -15,7 +15,7 @@ interface StudioKnobProps {
 }
 
 /**
- * Mastering-console tactile rotary knob:
+ * Mastering-console tactile rotary knob (generous 68px precision diameter):
  * - Vertical drag (Shift for fine precision), mouse wheel, keyboard arrows, double-click to reset.
  * - Click numeric readout to type an exact value directly.
  */
@@ -57,14 +57,13 @@ export function StudioKnob({
   };
 
   const norm = valToNorm(value);
-  // 270-degree sweep from -135 deg (7:30) to +135 deg (4:30)
   const startAngle = -135;
   const endAngle = 135;
   const curAngle = startAngle + norm * (endAngle - startAngle);
 
   const polar = (deg: number, r: number) => {
     const rad = ((deg - 90) * Math.PI) / 180;
-    return { x: 28 + r * Math.cos(rad), y: 28 + r * Math.sin(rad) };
+    return { x: 32 + r * Math.cos(rad), y: 32 + r * Math.sin(rad) };
   };
 
   const arcPath = (a0: number, a1: number, r: number) => {
@@ -74,8 +73,8 @@ export function StudioKnob({
     return `M ${p0.x.toFixed(2)} ${p0.y.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
   };
 
-  const tip = polar(curAngle, 15.5);
-  const inner = polar(curAngle, 7.5);
+  const tip = polar(curAngle, 18.5);
+  const inner = polar(curAngle, 8.5);
 
   const formatted = formatValue
     ? formatValue(value)
@@ -90,8 +89,8 @@ export function StudioKnob({
   };
 
   return (
-    <div className="flex flex-col items-center gap-1 select-none min-w-[74px]">
-      <span className="text-[10px] text-[#a0a8b4] text-center leading-tight">{label}</span>
+    <div className="flex flex-col items-center gap-1.5 select-none min-w-[88px]">
+      <span className="text-xs text-[#a0a8b4] text-center leading-tight font-medium">{label}</span>
 
       <div
         role="slider"
@@ -108,7 +107,7 @@ export function StudioKnob({
         onPointerMove={(e) => {
           const d = dragRef.current;
           if (!d) return;
-          const sensitivity = e.shiftKey ? 420 : 140;
+          const sensitivity = e.shiftKey ? 420 : 150;
           const delta = (d.startY - e.clientY) / sensitivity;
           onChange(normToVal(d.startNorm + delta));
         }}
@@ -132,45 +131,41 @@ export function StudioKnob({
             onChange(Math.max(min, Number((value - step).toFixed(4))));
           }
         }}
-        className="w-14 h-14 cursor-ns-resize focus:outline-none focus-visible:ring-1 focus-visible:ring-[#38bdf8] rounded-full"
+        className="w-[68px] h-[68px] cursor-ns-resize focus:outline-none focus-visible:ring-1 focus-visible:ring-[#38bdf8] rounded-full"
       >
-        <svg viewBox="0 0 56 56" className="w-full h-full">
-          {/* Outer inactive track arc */}
+        <svg viewBox="0 0 64 64" className="w-full h-full">
           <path
-            d={arcPath(startAngle, endAngle, 23)}
+            d={arcPath(startAngle, endAngle, 27)}
             fill="none"
             stroke="rgba(236,239,244,0.12)"
-            strokeWidth="3"
+            strokeWidth="3.4"
             strokeLinecap="round"
           />
-          {/* Active arc */}
           {norm > 0.004 && (
             <path
-              d={arcPath(startAngle, curAngle, 23)}
+              d={arcPath(startAngle, curAngle, 27)}
               fill="none"
               stroke={accent}
-              strokeWidth="3"
+              strokeWidth="3.4"
               strokeLinecap="round"
             />
           )}
-          {/* Machined knob body */}
           <circle
-            cx="28"
-            cy="28"
-            r="17.5"
+            cx="32"
+            cy="32"
+            r="20.5"
             fill="#14171c"
             stroke="rgba(236,239,244,0.18)"
             strokeWidth="1.2"
           />
-          <circle cx="28" cy="28" r="14.5" fill="#1b1f26" />
-          {/* Pointer line */}
+          <circle cx="32" cy="32" r="17" fill="#1b1f26" />
           <line
             x1={inner.x}
             y1={inner.y}
             x2={tip.x}
             y2={tip.y}
             stroke={accent}
-            strokeWidth="2.4"
+            strokeWidth="2.8"
             strokeLinecap="round"
           />
         </svg>
@@ -188,7 +183,7 @@ export function StudioKnob({
             if (e.key === 'Enter') commitDraft();
             if (e.key === 'Escape') setEditing(false);
           }}
-          className="w-16 text-center bg-[#0d0f12] border border-[#38bdf8] rounded px-1 py-0.5 font-mono-num text-[11px] text-[#eceff4]"
+          className="w-20 text-center bg-[#0d0f12] border border-[#38bdf8] rounded px-1.5 py-0.5 font-mono-num text-xs text-[#eceff4]"
         />
       ) : (
         <button
@@ -197,8 +192,8 @@ export function StudioKnob({
             setDraft(String(value));
             setEditing(true);
           }}
-          title="點擊直接輸入數值"
-          className="font-mono-num text-[11px] text-[#eceff4] px-1.5 py-0.5 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] hover:border-[rgba(236,239,244,0.22)] cursor-text"
+          title="點擊直接輸入精準數值"
+          className="font-mono-num text-xs text-[#eceff4] px-2 py-0.5 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] hover:border-[rgba(236,239,244,0.24)] cursor-text"
         >
           {formatted}
         </button>

@@ -482,6 +482,13 @@ pub fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetrySnapshot, St
 }
 
 #[tauri::command]
+pub fn reset_xruns(state: State<'_, AppState>) -> Result<(), String> {
+    let g = state.0.lock().map_err(|e| e.to_string())?;
+    g.engine.reset_xruns();
+    Ok(())
+}
+
+#[tauri::command]
 pub fn run_calibration_sweep(
     request: SweepCaptureRequest,
     smoothing: SmoothingMode,

@@ -5,9 +5,11 @@
 ## [Unreleased]
 
 ### Added
-- 內嵌 3 組取自 GitHub 開源社群（`pelennor2170/NAM_models`、`tone-3000/nam-wasm`）之真實硬體真空管 `.nam` 採樣模型（EL84 真空管後級無箱體全頻、Fender Twin Reverb Clean、Tone3000 Deluxe），於 `audio/assets/nam/` 隨程式開箱即用。
-- 視覺化效果器 UI（`StudioKnob` 旋鈕與 HiDPI Canvas 視覺圖表）：Compressor 即時輸入／輸出轉移曲線與 GR 表、True-Peak 磚牆上限曲線、Linkwitz Transform 密封箱原始滾降 vs 延伸曲線與說明、NAM 真空管視覺面板（含動態燈絲亮度與社群採樣快選）、2.1 分頻曲線、延遲距離幾何圖與 FIR 脈衝波形預覽。
-- 右上角音效預設下拉選單與「音效預設管理」視窗（支援自訂名稱、輸出目標群組、起始路由範本建立、更名、複製與刪除）。
+- 內嵌 6 組取自 GitHub 開源社群（`pelennor2170/NAM_models`、`tone-3000/nam-wasm`）之真實硬體真空管與類比前級 `.nam` 採樣模型（EL84 清澈溫潤、EL84 飽滿渾厚 MV10、EP-3 復古磁帶磁性前級、EP-3 低頻厚度補強、Fender Twin Reverb、Tone3000 Deluxe），附自動 RMS 響度對齊（`autoLoudnessMatch`）。
+- 新增專屬日常主力預設「我的桌面監聽（校正 + 可切真空管 + 低頻厚度）」，支援聲學校正後一鍵開關並列真空管與低頻厚度 EQ。
+- 新增全域 `Ctrl+Z` / `Ctrl+Y` 復原與重做堆疊、介面縮放比例（`100%`–`150%`）、校正頁「目標曲線差異比較圖說（SVG）」、節點畫布專屬原生右鍵選單，以及即時 DSP CPU 負載 / Xrun 逾時欠載診斷與 Windows `THREAD_PRIORITY_TIME_CRITICAL` 音訊執行緒提權。
+- 將 WaveNet `.nam` 推論引擎升級為 Block-Planar SIMD 捲積＋Padé [7/6] 快速雙曲正切，實測 6 組真實模型提速 **3.5x–5.2x**（EL84 降至 `10.6% RT CPU`，13,802 參數 Standard 降至 `25–29% RT CPU`）。
+- 視覺化效果器 UI 全面放大比例（`68px StudioKnob` 與更寬敞的 Limiter / Compressor / Linkwitz / NAM 面板），節點路由新增不同形狀與專屬圖示（終端膠囊、分流／混音切角八邊形、EQ 左色條、動態／真空管頂色條）並修正拖曳距離誤判虛線問題；全面停用 WebView2 預設瀏覽器右鍵選單。
 
 ### Changed
 - 資訊架構大幅簡化：首頁「主控台」直接整合「訊號路由機架」＋「點選節點開啟視覺化效果／EQ 畫布」；「裝置與路由」與「訊號產生器」整併為「裝置與測試」頁面；「PA 現場調校」收納至左側底部次要入口；移除左下角冗餘群組卡片、移除頂部重複靜音按鈕與重複 Bypass 預設檔。

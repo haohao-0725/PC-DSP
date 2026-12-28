@@ -117,6 +117,7 @@ pub fn run() {
             commands::update_generator,
             commands::update_tray_preference,
             commands::get_telemetry,
+            commands::reset_xruns,
             commands::run_calibration_sweep,
             commands::resmooth_capture,
             commands::compute_calibration_autoeq,

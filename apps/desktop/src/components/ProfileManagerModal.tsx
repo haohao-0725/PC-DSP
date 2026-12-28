@@ -10,7 +10,7 @@ interface ProfileManagerModalProps {
   onCreate: (
     name: string,
     outputGroup: OutputGroup,
-    template: 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
+    template: 'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
   ) => Promise<void>;
   onRename: (profileId: string, newName: string, outputGroup: OutputGroup) => Promise<void>;
   onDuplicate: (profileId: string, newName: string) => Promise<void>;
@@ -31,8 +31,8 @@ export function ProfileManagerModal({
   const [newName, setNewName] = useState('');
   const [newGroup, setNewGroup] = useState<OutputGroup>('speakers');
   const [newTemplate, setNewTemplate] = useState<
-    'clean' | 'diy_speaker' | 'headphones' | 'tube_nam'
-  >('clean');
+    'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam'
+  >('daily_monitor');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editGroup, setEditGroup] = useState<OutputGroup>('speakers');
@@ -129,15 +129,21 @@ export function ProfileManagerModal({
                   value={newTemplate}
                   onChange={(e) =>
                     setNewTemplate(
-                      e.target.value as 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
+                      e.target.value as
+                        | 'daily_monitor'
+                        | 'clean'
+                        | 'diy_speaker'
+                        | 'headphones'
+                        | 'tube_nam',
                     )
                   }
                   className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.14)] rounded px-2 py-1.5 text-xs text-[#eceff4]"
                 >
+                  <option value="daily_monitor">我的桌面監聽（校正 + 可切真空管 + 低頻厚度）</option>
                   <option value="clean">標準 EQ 路由（乾淨空白）</option>
-                  <option value="diy_speaker">DIY 密封箱監聽（含 LT40 + 校正）</option>
+                  <option value="diy_speaker">DIY 密封箱低頻延伸（LT40 + 校正）</option>
                   <option value="headphones">耳機 Harman 參考</option>
-                  <option value="tube_nam">真空管 NAM 並列染色（EL84 實機採樣）</option>
+                  <option value="tube_nam">真空管 NAM 並列染色（預設開啟）</option>
                 </select>
               </label>
             </div>

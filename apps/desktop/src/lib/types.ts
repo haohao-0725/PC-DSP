@@ -298,6 +298,11 @@ export interface TelemetrySnapshot {
   volumeGuardAttenDb: number;
   latencyMs: number;
   xruns: number;
+  dspCpuLoadPct: number;
+  cpuOverload: boolean;
+  callbackOverruns: number;
+  bufferUnderruns: number;
+  namRuntimeStatus: string;
   asrcDriftPpm: number;
   rtaFreqsHz: number[];
   rtaBinsDb: number[];
@@ -460,14 +465,17 @@ export interface NamModelInfo {
   version: string;
   sampleRateHz: number | null;
   parameterCount: number;
+  autoMatchGainDb: number;
 }
 
 export interface BundledNamModel {
   uri: string;
   displayName: string;
+  toneTag: string;
   subtitle: string;
   source: string;
   architecture: string;
+  cpuTier: string;
   parameterCount: number;
 }
 
