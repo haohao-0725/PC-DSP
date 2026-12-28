@@ -5,3 +5,5 @@
 | ID | 標題 | 狀態 | Phase | 最後更新 |
 | --- | --- | --- | --- | --- |
 | [SPEC-0001](SPEC-0001-core-dsp-and-acoustics.md) | 核心 64-bit DSP 引擎、聲學量測演算法、AutoEQ 與 CLI 驗證工具 | `done` | 1 | 2026-12-28 |
+| [SPEC-0002](SPEC-0002-routing-and-desktop-console.md) | 跨平台常駐音訊路由（ASRC）、系統匣與桌面主控制台 | `done` | 2 | 2026-12-28 |
+| [SPEC-0003](SPEC-0003-measurement-charts-and-wizard.md) | 全雙工聲學量測、專業聲學圖表與自動校正驗證閉環 | `in-progress` | 3 | 2026-12-28 |

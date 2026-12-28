@@ -1,0 +1,343 @@
+export type OutputGroup = 'speakers' | 'headphones' | 'lineOut' | 'paSystem';
+export type BiquadTopology = 'standardRbj' | 'analogMatched';
+export type ChannelMask = 'stereo' | 'left' | 'right';
+export type CrossoverSlope = 'lr2_12dB' | 'lr4_24dB' | 'lr8_48dB' | 'bw2_12dB' | 'bw4_24dB';
+export type FirPhaseMode = 'minimumPhase' | 'linearPhase' | 'mixedPhase';
+export type PluginFormat = 'clap' | 'vst3';
+export type GeneratorMode = 'off' | 'whiteNoise' | 'pinkNoise' | 'sineWave' | 'logSweep' | 'polarityPulse';
+export type GeneratorChannel = 'stereo' | 'leftOnly' | 'rightOnly';
+export type SmoothingMode = 'none' | 'octave1_24' | 'octave1_12' | 'octave1_6' | 'octave1_3' | 'psychoacoustic';
+
+export interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+export type FilterType =
+  | 'peaking'
+  | 'lowShelf'
+  | 'highShelf'
+  | 'lowPass'
+  | 'highPass'
+  | 'bandPass'
+  | 'notch'
+  | 'allPass'
+  | { linkwitzTransform: { f0Hz: number; q0: number; fpHz: number; qp: number } }
+  | { rawIir: BiquadCoeffs };
+
+export interface PeqBand {
+  id: string;
+  enabled: boolean;
+  channelMask: ChannelMask;
+  filterType: FilterType;
+  freqHz: number;
+  gainDb: number;
+  q: number;
+  topology: BiquadTopology;
+}
+
+export type NodeKind =
+  | { type: 'input' }
+  | { type: 'output' }
+  | {
+      type: 'preamp';
+      gainDb: number;
+      autoHeadroom: boolean;
+      monoSum: boolean;
+      balance: number;
+      polarityL: boolean;
+      polarityR: boolean;
+    }
+  | {
+      type: 'linkwitzTransform';
+      f0Hz: number;
+      q0: number;
+      fpHz: number;
+      qp: number;
+      subsonicHpHz: number | null;
+      subsonicQ: number;
+    }
+  | { type: 'calibrationEq'; bands: PeqBand[]; locked: boolean }
+  | { type: 'toneEq'; bands: PeqBand[] }
+  | {
+      type: 'firConvolver';
+      label: string;
+      phaseMode: FirPhaseMode;
+      irPath: string | null;
+      tapsL: number[];
+      tapsR: number[];
+    }
+  | {
+      type: 'crossoverSplit';
+      crossoverHz: number;
+      slope: CrossoverSlope;
+      subMonoSum: boolean;
+    }
+  | {
+      type: 'delayAlign';
+      delayLMs: number;
+      delayRMs: number;
+      polarityL: boolean;
+      polarityR: boolean;
+      gainLDb: number;
+      gainRDb: number;
+    }
+  | {
+      type: 'compressor';
+      thresholdDb: number;
+      ratio: number;
+      attackMs: number;
+      releaseMs: number;
+      kneeDb: number;
+      makeupDb: number;
+      autoMakeup: boolean;
+      sidechainHpfHz: number;
+      mix: number;
+    }
+  | {
+      type: 'namModel';
+      modelPath: string | null;
+      modelName: string;
+      inputDriveDb: number;
+      outputTrimDb: number;
+      autoLoudnessMatch: boolean;
+      wetDry: number;
+      oversampling: number;
+    }
+  | {
+      type: 'externalPlugin';
+      pluginId: string;
+      format: PluginFormat;
+      name: string;
+      path: string;
+      stateBase64: string | null;
+      mix: number;
+    }
+  | {
+      type: 'truePeakLimiter';
+      ceilingDbtp: number;
+      releaseMs: number;
+      lookaheadMs: number;
+    }
+  | { type: 'splitter'; gainDb: number }
+  | { type: 'mixer'; wetDry: number | null; outputGainDb: number };
+
+export interface DspNode {
+  id: string;
+  label: string;
+  enabled: boolean;
+  x: number;
+  y: number;
+  kind: NodeKind;
+}
+
+export interface DspEdge {
+  id: string;
+  fromNode: string;
+  fromPort: number;
+  toNode: string;
+  toPort: number;
+  gainDb: number;
+}
+
+export interface DspGraph {
+  nodes: DspNode[];
+  edges: DspEdge[];
+}
+
+export interface PhysicalGuardrailConfig {
+  enabled: boolean;
+  expertUnlocked: boolean;
+  maxBoostDb: number;
+  lfCutoffHz: number;
+  maxQ: number;
+  autoHeadroomMarginDb: number;
+  excursionWarnBoostDb: number;
+}
+
+export interface SwitchVolumeGuardConfig {
+  enabled: boolean;
+  maxUpwardJumpDb: number;
+  alwaysGuardSpeakerToHeadphone: boolean;
+  releaseRampMs: number;
+}
+
+export interface PhysicalWarning {
+  severity: 'info' | 'warn' | 'caution';
+  code: string;
+  message: string;
+  detail: string;
+}
+
+export type TargetCurve =
+  | 'flat'
+  | { nearfieldTilt: { slopeDbPerOct: number } }
+  | 'harmanRoom'
+  | 'bkHouse'
+  | { custom: { points: [number, number][] } };
+
+export type SpeakerTopology =
+  | 'stereo20'
+  | { sub21: { crossoverHz: number; slope: CrossoverSlope; subChannelIndex: number } }
+  | { multiWayPa: { busNames: string[] } };
+
+export interface CalibrationSummary {
+  measuredAt: string;
+  micName: string;
+  micCalFile: string | null;
+  rmseBeforeDb: number;
+  rmseAfterDb: number;
+  maxDevAfterDb: number;
+  verifiedByResweep: boolean;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  outputGroup: OutputGroup;
+  topology: SpeakerTopology;
+  graph: DspGraph;
+  targetCurve: TargetCurve;
+  guardrails: PhysicalGuardrailConfig;
+  outputTrimDb: number;
+  hotkey: string | null;
+  notes: string;
+  calibrationSummary: CalibrationSummary | null;
+}
+
+export interface RoutingConfig {
+  inputDeviceName: string | null;
+  inputChannelStart: number;
+  outputDeviceName: string | null;
+  outputChannelStart: number;
+  preferredSampleRateHz: number;
+  bufferFrames: number;
+  asrcEnabled: boolean;
+  switchGuard: SwitchVolumeGuardConfig;
+}
+
+export interface RoutingStatus {
+  running: boolean;
+  hostName: string;
+  inputDeviceName: string;
+  outputDeviceName: string;
+  inputChannelLabel: string;
+  outputChannelLabel: string;
+  sampleRateHz: number;
+  bufferFrames: number;
+  estimatedLatencyMs: number;
+  asrcActive: boolean;
+  hardwareLockedDisconnected: boolean;
+  lastError: string | null;
+}
+
+export interface ChannelPairOption {
+  startIndex: number;
+  label: string;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  hostName: string;
+  direction: 'input' | 'output';
+  isDefault: boolean;
+  isVirtualHint: boolean;
+  maxChannels: number;
+  defaultSampleRateHz: number;
+  channelPairs: ChannelPairOption[];
+}
+
+export interface AudioInventory {
+  hostName: string;
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+}
+
+export interface SwitchGuardDecision {
+  triggered: boolean;
+  temporaryAttenuationDb: number;
+  unguardedDeltaDb: number;
+  reason: string;
+}
+
+export interface GeneratorConfig {
+  mode: GeneratorMode;
+  channel: GeneratorChannel;
+  levelDbfs: number;
+  safetyCeilingDbfs: number;
+  sineFreqHz: number;
+  sweepStartHz: number;
+  sweepEndHz: number;
+  sweepDurationS: number;
+}
+
+export interface NodeTelemetry {
+  id: string;
+  peakDb: number;
+  enabled: boolean;
+}
+
+export interface TelemetrySnapshot {
+  inputPeakLDb: number;
+  inputPeakRDb: number;
+  outputPeakLDb: number;
+  outputPeakRDb: number;
+  outputRmsLDb: number;
+  outputRmsRDb: number;
+  truePeakDbtp: number;
+  momentaryLufs: number;
+  shortTermLufs: number;
+  compGrDb: number;
+  limiterGrDb: number;
+  autoHeadroomDb: number;
+  volumeGuardActive: boolean;
+  volumeGuardAttenDb: number;
+  latencyMs: number;
+  xruns: number;
+  asrcDriftPpm: number;
+  rtaFreqsHz: number[];
+  rtaBinsDb: number[];
+  nodePeaks: NodeTelemetry[];
+  clippingDetected: boolean;
+}
+
+export interface PersistedWorkspace {
+  activeProfileId: string;
+  profiles: Profile[];
+  routing: RoutingConfig;
+  masterGainDb: number;
+  minimizeToTrayOnClose: boolean;
+  lastMicCalPath: string | null;
+}
+
+export interface BootstrapPayload {
+  workspace: PersistedWorkspace;
+  routingStatus: RoutingStatus;
+  globalBypass: boolean;
+  muted: boolean;
+  generator: GeneratorConfig;
+  lastGuardDecision: SwitchGuardDecision | null;
+  micCalName: string | null;
+  activeSyncPath: string;
+}
+
+export interface ProfileSwitchResponse {
+  activeProfileId: string;
+  guardDecision: SwitchGuardDecision;
+  routingStatus: RoutingStatus;
+}
+
+export interface ProfileCurveAnalysis {
+  freqsHz: number[];
+  magLDb: number[];
+  magRDb: number[];
+  phaseLDeg: number[];
+  groupDelayLMs: number[];
+  autoHeadroomDb: number;
+  midbandReferenceDb: number;
+  warnings: PhysicalWarning[];
+}

@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- Phase 2（`pcdsp-audio::routing`）：無鎖跨裝置即時音訊橋接（`LiveRoutingEngine`），支援虛擬音訊輸入 → 64-bit ASRC → 64-bit DAG DSP 引擎 → 鎖定實體輸出（含斷線靜音鎖定保護）與獨立 30 Hz 遙測執行緒。
+- Phase 2（`pcdsp-desktop`）：建立 Tauri 2 + React 19 / TypeScript / Vite / Tailwind CSS 4 跨平台桌面工作站與系統匣背景常駐（關閉縮至系統匣、右鍵快切 Bypass / 開啟 / 離開、同步輸出 `active-profile.json`）。
+- Phase 2（UI）：實作頂部常駐硬體狀態與 Profile 快切列、切換音量保護（Switch Volume Guard）動態警戒橫幅、HiDPI Canvas 頻率響應／相位／群延遲／RTA／拖曳式 PEQ 編輯器、原生 Linkwitz Transform 面板、可解鎖物理警告列、泛用濾波檔匯入匯出、訊號產生器與右側專業表頭機架。
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

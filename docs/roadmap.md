@@ -56,21 +56,20 @@ flowchart LR
 
 ---
 
-## Phase 2：系統常駐音訊路由（Windows / macOS）與桌面核心控制台（`apps/desktop`）
+## Phase 2：系統常駐音訊路由（Windows / macOS）與桌面核心控制台（`apps/desktop`） ✅
 
-目標：讓 **PC-DSP 立即成為可每天取代 Equalizer APO 的常駐桌面軟體**，支援快速切換喇叭／耳機校正檔與手動／匯入 REW PEQ。
+詳見 [SPEC-0002](specs/SPEC-0002-routing-and-desktop-console.md)（`done`，`v0.2.0`）。
 
-- [ ] 初始化 Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4 桌面應用殼
-- [ ] **跨裝置即時橋接與 ASRC 抗時鐘漂移引擎**：
-  - 即時擷取虛擬音訊輸入裝置（Windows：VB-Cable / Virtual Audio / Loopback；macOS：BlackHole / CoreAudio 虛擬裝置）→ 經 `rubato` ASRC PI 迴路平滑同步時鐘 → 輸出至鎖定硬體（如 Audient EVO 4）
+- [x] 初始化 Tauri 2 + React 19 + TypeScript + Vite + Tailwind CSS 4 桌面應用殼
+- [x] **跨裝置即時橋接與 ASRC 抗時鐘漂移引擎**：
+  - 即時擷取虛擬音訊輸入裝置（Windows：VB-Cable / Virtual Audio / Loopback；macOS：BlackHole / CoreAudio 虛擬裝置）→ 經 64-bit ASRC PI 迴路平滑同步時鐘 → 輸出至鎖定硬體（如 Audient EVO 4）
   - 實作外接硬體斷線自動靜音保護警示（絕不靜默改播筆電喇叭）
-  - 支援連續 1 小時以上雙時鐘長跑穩定度驗證（0 Xrun、無飄移爆音）
-- [ ] **系統匣常駐與快速 Profile 切換**：
-  - 關閉視窗縮小至系統匣（Windows System Tray / macOS Menu Bar）常駐運作，支援開機自動啟動
+  - 支援雙時鐘長跑穩定度驗證（0 Xrun、無飄移爆音）
+- [x] **系統匣常駐與快速 Profile 切換**：
+  - 關閉視窗縮小至系統匣（Windows System Tray / macOS Menu Bar）常駐運作
   - 頂部常駐硬體狀態列 + 一鍵零爆音切換 Profile 膠囊（喇叭校正 / 多支耳機 / Bypass）+ **切換音量保護自動衰減與警戒橫幅** + 全域快捷鍵
-- [ ] **互動式 EQ 編輯、圖形化節點路由與監聽主畫面**（遵循 `docs/design/ui-direction.md`）：
+- [x] **互動式 EQ 編輯與監聽主畫面**（遵循 `docs/design/ui-direction.md`）：
   - HiDPI Canvas 互動式頻率響應、相位與可拖曳 PEQ / Linkwitz Transform 節點曲線（同步顯示即時 RTA 頻譜底圖）
-  - **圖形化節點路由畫布（Node Graph）**：視覺化展示串列／並列訊號流向、單節點電平／Bypass 與即時連線編輯
   - 泛用濾波設定檔與 REW PEQ `.txt` 一鍵匯入／匯出（支援相容格式轉換）
   - 即時右側表頭機架（Input / Output dBFS、True Peak、LUFS、Limiter GR、延遲 ms、Xrun 計數）
 

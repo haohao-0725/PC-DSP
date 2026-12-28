@@ -1,0 +1,122 @@
+use std::fs;
+use std::path::PathBuf;
+
+use pcdsp_audio::routing::RoutingConfig;
+use pcdsp_core::model::Profile;
+use serde::{Deserialize, Serialize};
+
+/// Persisted application library and preferences stored in the user's config directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWorkspace {
+    pub active_profile_id: String,
+    pub profiles: Vec<Profile>,
+    pub routing: RoutingConfig,
+    pub master_gain_db: f64,
+    pub minimize_to_tray_on_close: bool,
+    pub last_mic_cal_path: Option<String>,
+}
+
+impl Default for PersistedWorkspace {
+    fn default() -> Self {
+        let profiles = vec![
+            Profile::factory_diy_coaxial_monitor(),
+            Profile::factory_headphones_reference(),
+            Profile::factory_parallel_tube_nam(),
+            Profile::factory_bypass(),
+        ];
+        Self {
+            active_profile_id: profiles[0].id.clone(),
+            profiles,
+            routing: RoutingConfig::default(),
+            master_gain_db: 0.0,
+            minimize_to_tray_on_close: true,
+            last_mic_cal_path: None,
+        }
+    }
+}
+
+/// Shared active-profile sync payload watched by the Phase 6 DAW Monitor Plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedActiveProfileSync {
+    pub revision: u64,
+    pub global_bypass: bool,
+    pub profile: Profile,
+}
+
+/// Resolve the cross-platform user config directory for PC-DSP (`%APPDATA%/PC-DSP` or `~/.config/pc-dsp`).
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("PC-DSP");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PC-DSP");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".config").join("pc-dsp");
+    }
+    PathBuf::from(".local").join("pc-dsp-config")
+}
+
+pub fn workspace_file_path() -> PathBuf {
+    app_data_dir().join("workspace.json")
+}
+
+pub fn active_profile_sync_path() -> PathBuf {
+    app_data_dir().join("active-profile.json")
+}
+
+pub fn load_workspace() -> PersistedWorkspace {
+    let path = workspace_file_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(ws) = serde_json::from_str::<PersistedWorkspace>(&raw) {
+            if !ws.profiles.is_empty() {
+                return ws;
+            }
+        }
+    }
+    let default_ws = PersistedWorkspace::default();
+    let _ = save_workspace(&default_ws);
+    default_ws
+}
+
+pub fn save_workspace(ws: &PersistedWorkspace) -> Result<(), String> {
+    let dir = app_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("無法建立設定目錄：{e}"))?;
+    let path = workspace_file_path();
+    let tmp = dir.join("workspace.json.tmp");
+    let json = serde_json::to_string_pretty(ws).map_err(|e| e.to_string())?;
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Atomically mirror the active profile for companion DAW monitoring plugins.
+pub fn write_active_profile_sync(
+    revision: u64,
+    global_bypass: bool,
+    profile: &Profile,
+) -> Result<(), String> {
+    let dir = app_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let payload = SharedActiveProfileSync {
+        revision,
+        global_bypass,
+        profile: profile.clone(),
+    };
+    let tmp = dir.join("active-profile.json.tmp");
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, active_profile_sync_path()).map_err(|e| e.to_string())?;
+    Ok(())
+}

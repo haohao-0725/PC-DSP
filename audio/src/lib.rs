@@ -8,5 +8,6 @@ pub mod error;
 pub mod generator;
 pub mod meter;
 pub mod offline;
+pub mod routing;
 
 pub use error::AudioError;
