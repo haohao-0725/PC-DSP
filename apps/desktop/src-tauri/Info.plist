@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PC-DSP 需要音訊輸入（麥克風）權限，以擷取系統虛擬音訊通道（PC-DSP Audio / BlackHole）進行即時 64-bit DSP 處理，並接收量測麥克風（如 Dayton EMM-6）執行聲學自動校正。</string>
+</dict>
+</plist>

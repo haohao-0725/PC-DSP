@@ -9,6 +9,7 @@
 # Git hooks and shell scripts MUST be LF or Git Bash / macOS sh cannot run them.
 .githooks/* text eol=lf
 *.sh        text eol=lf
+*.command   text eol=lf
 
 # Images / media
 *.jpg   binary

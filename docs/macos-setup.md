@@ -10,7 +10,7 @@ PC-DSP 提供 **Universal（Apple Silicon M1/M2/M3/M4 + Intel x86_64）** 原生
 
 ### 解法 A（最快速、一勞永逸，推薦）
 
-1. 打開下載的 **`PC-DSP_1.1.0_universal.dmg`**，將 **`PC-DSP.app`** 拖曳到 **`Applications`（應用程式）** 資料夾。
+1. 打開下載的 **`PC-DSP_1.1.1_universal.dmg`**，將 **`PC-DSP.app`** 拖曳到 **`Applications`（應用程式）** 資料夾。
 2. 開啟「終端機（Terminal）」，複製貼上以下指令移除下載隔離標記（`com.apple.quarantine`）：
    ```bash
    xattr -cr "/Applications/PC-DSP.app"
@@ -30,7 +30,7 @@ PC-DSP 提供 **Universal（Apple Silicon M1/M2/M3/M4 + Intel x86_64）** 原生
 
 免核心擴充（Zero-Kext）、免重開機、免裝 Homebrew，並**完整保留 Mac 鍵盤音量加減與靜音控制**！
 
-1. 在 **`PC-DSP_1.1.0_universal.dmg`** 內（或下載獨立檔 `PC-DSP-Audio-Driver-macos-universal.zip` 解壓後），找到 **`PC-DSP-Audio-Driver`** 資料夾。
+1. 在 **`PC-DSP_1.1.1_universal.dmg`** 內（或下載獨立檔 `PC-DSP-Audio-Driver-macos-universal.zip` 解壓後），找到 **`PC-DSP-Audio-Driver`** 資料夾。
 2. 執行一鍵安裝腳本（擇一方式）：
    - **終端機執行（最穩定，不會被 Gatekeeper 攔截）**：
      將 `Install-PC-DSP-Audio-Driver.command` 拖進終端機視窗，或切換到該目錄執行：
@@ -61,15 +61,19 @@ PC-DSP 提供 **Universal（Apple Silicon M1/M2/M3/M4 + Intel x86_64）** 原生
 
 macOS 將**所有音訊輸入裝置**（包含虛擬裝置 **`PC-DSP Audio`**、**`BlackHole 2ch`** 以及實體量測麥克風 **Dayton EMM-6**）皆歸類在「麥克風權限」底下。若未授權，PC-DSP 讀到的虛擬音訊會永遠是靜音！
 
-- 首次啟動引擎時若彈出麥克風權限視窗，請點選「**允許**」。
-- 若不慎拒絕或沒有聲音，請至「**系統設定 → 隱私權與安全性 → 麥克風**」，確認已開啟 **`PC-DSP`** 的開關，再重新啟動 PC-DSP。
+- 首次啟動引擎時會自動彈出麥克風權限視窗，請點選「**允許**」。
+- 若先前曾開啟過舊版 `v1.1.0` 或不小心按到拒絕，請於終端機執行下列指令重置權限快取並重新啟動 PC-DSP：
+  ```bash
+  tccutil reset Microphone com.pcdsp.desktop
+  ```
+- 亦可隨時於「**系統設定 → 隱私權與安全性 → 麥克風**」確認已勾選開啟 **`PC-DSP`**。
 
 ### 全域系統路由步驟
 
 1. 開啟 macOS「**系統設定 → 聲音 → 輸出**」（或點擊右上角控制中心音量圖示），將系統輸出選擇為 **`PC-DSP Audio`**（或 `BlackHole 2ch`）。
 2. 開啟 **PC-DSP** → 左側「**裝置與測試**」：
-   - **輸入來源**：選擇 **`[虛擬] PC-DSP Audio`**（或 `BlackHole 2ch`）。
-   - **實體硬體輸出**：鎖定選擇您的 **Audient EVO 4**、外接 DAC、耳機或 Mac 內建喇叭。
+   - **輸入來源**：macOS 偵測到 `PC-DSP Audio` 後會**自動橋接綁定**（平常無需手動選擇；如需改選其他輸入可點「手動改選」）。
+   - **實體硬體輸出**：鎖定選擇您的 **Audient EVO 4**、外接 DAC、耳機或 Mac 內建喇叭（系統已自動排除虛擬裝置防止誤選迴授）。
    - 勾選 **啟用 64-bit ASRC 自適應抗時鐘漂移重取樣** 與 **啟用 Profile 切換音量保護**。
 3. 點擊「**套用並啟動 64-bit 路由**」即可開始常駐！關閉視窗後會縮至頂部 Menu Bar 繼續在背景處理所有系統音效。
 
