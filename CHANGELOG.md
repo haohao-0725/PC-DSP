@@ -2,7 +2,7 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
-## [1.1.1] - 2026-12-28
+## [1.1.2] - 2026-12-28
 
 ### Fixed
 - **macOS 麥克風／虛擬音訊輸入權限修復**：補齊 `apps/desktop/src-tauri/Info.plist`（`NSMicrophoneUsageDescription`）與 `Entitlements.plist`（`com.apple.security.device.audio-input = true`）並嵌入簽章，徹底解決先前版本在 macOS 無法跳出麥克風權限提示、「隱私權與安全性 → 麥克風」看不到 PC-DSP 以及所有輸入訊號皆被系統靜音填 0 之問題。
