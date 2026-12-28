@@ -1,0 +1,244 @@
+use std::f64::consts::PI;
+
+/// High-precision 64-bit Windowed-Sinc Adaptive Asynchronous Sample Rate Converter (ASRC).
+///
+/// Uses a critically-damped continuous-time PI fill-level controller to dynamically adjust
+/// the resampling ratio (ppm precision), completely eliminating clock-drift buffer overruns /
+/// underruns when bridging a virtual audio device to an independent physical DAC clock.
+pub struct AdaptiveAsrcStereo {
+    output_sr_hz: f64,
+    nominal_ratio: f64,
+    current_ratio: f64,
+    target_fill_frames: f64,
+    kp: f64,
+    ki: f64,
+    integral: f64,
+    /// Pre-allocated circular input history buffer for 32-tap sinc interpolation.
+    ring_l: Vec<f64>,
+    ring_r: Vec<f64>,
+    capacity: usize,
+    write_pos: usize,
+    read_pos: usize,
+    available: usize,
+    frac_phase: f64,
+    half_taps: usize,
+    xruns: u64,
+    drift_ppm: f64,
+}
+
+impl AdaptiveAsrcStereo {
+    /// Create a zero-allocation stereo ASRC with nominal ratio `input_sr / output_sr`.
+    pub fn new(input_sr_hz: f64, output_sr_hz: f64, target_buffer_frames: usize) -> Self {
+        let half_taps = 16usize; // 32-tap Blackman-Harris windowed sinc -> < -92 dB sidelobe rejection
+        let target = target_buffer_frames.max(half_taps * 4);
+        let capacity = (target * 4).next_power_of_two().max(2048);
+        let out_sr = output_sr_hz.max(1.0);
+        let nominal = input_sr_hz / out_sr;
+
+        // Critically-damped continuous-time PI design (natural bandwidth wn = 0.8 rad/s, zeta = 1.0):
+        //   d(fill)/dt = f_in - f_out * (1 + u)  =>  kp = 2*zeta*wn / f_out,  ki = wn^2 / f_out
+        // Low proportional gain minimizes discrete packet-arrival jitter while integral locks exact ppm.
+        let wn = 0.8_f64;
+        let zeta = 1.0_f64;
+        let kp = (2.0 * zeta * wn) / out_sr;
+        let ki = (wn * wn) / out_sr;
+
+        Self {
+            output_sr_hz: out_sr,
+            nominal_ratio: nominal,
+            current_ratio: nominal,
+            target_fill_frames: target as f64,
+            kp,
+            ki,
+            integral: 0.0,
+            ring_l: vec![0.0; capacity],
+            ring_r: vec![0.0; capacity],
+            capacity,
+            write_pos: 0,
+            read_pos: 0,
+            available: 0,
+            frac_phase: 0.0,
+            half_taps,
+            xruns: 0,
+            drift_ppm: 0.0,
+        }
+    }
+
+    /// Push newly captured input frames into the ASRC ring buffer.
+    pub fn push_input(&mut self, in_l: &[f64], in_r: &[f64]) {
+        let n = in_l.len().min(in_r.len());
+        let mask = self.capacity - 1;
+        for i in 0..n {
+            if self.available >= self.capacity - 2 {
+                // Overrun protection: drop oldest frame and record xrun
+                self.read_pos = (self.read_pos + 1) & mask;
+                self.available -= 1;
+                self.xruns += 1;
+            }
+            self.ring_l[self.write_pos] = in_l[i];
+            self.ring_r[self.write_pos] = in_r[i];
+            self.write_pos = (self.write_pos + 1) & mask;
+            self.available += 1;
+        }
+    }
+
+    /// Pull `out_l.len()` resampled output frames synchronized to the output DAC clock.
+    pub fn pull_output(&mut self, out_l: &mut [f64], out_r: &mut [f64]) {
+        let n = out_l.len().min(out_r.len());
+        let mask = self.capacity - 1;
+
+        // Update continuous-time PI clock-drift controller with anti-windup using continuous fractional fill
+        let dt_s = n as f64 / self.output_sr_hz;
+        let continuous_fill = self.available as f64 - self.frac_phase;
+        let predicted_post_fill = continuous_fill - n as f64 * self.nominal_ratio;
+        let error = predicted_post_fill - self.target_fill_frames;
+        let raw_adj = self.kp * error + self.ki * self.integral;
+        let rel_adj = raw_adj.clamp(-0.005, 0.005);
+        // Conditional integration (anti-windup): only integrate when unsaturated or unwinding
+        if (raw_adj - rel_adj).abs() < 1e-12 || (error * raw_adj < 0.0) {
+            let max_int = 0.005 / self.ki.max(1e-12);
+            self.integral = (self.integral + error * dt_s).clamp(-max_int, max_int);
+        }
+        self.current_ratio = self.nominal_ratio * (1.0 + rel_adj);
+        self.drift_ppm = rel_adj * 1_000_000.0;
+
+        let min_needed = self.half_taps * 2 + 2;
+
+        for i in 0..n {
+            if self.available < min_needed {
+                out_l[i] = 0.0;
+                out_r[i] = 0.0;
+                self.xruns += 1;
+                continue;
+            }
+
+            let center = (self.read_pos + self.half_taps) & mask;
+            let (sl, sr) = self.eval_sinc(center, self.frac_phase);
+            out_l[i] = sl;
+            out_r[i] = sr;
+
+            self.frac_phase += self.current_ratio;
+            let step = self.frac_phase.floor() as usize;
+            if step > 0 {
+                self.frac_phase -= step as f64;
+                let adv = step.min(self.available.saturating_sub(min_needed));
+                self.read_pos = (self.read_pos + adv) & mask;
+                self.available -= adv;
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_sinc(&self, center: usize, frac: f64) -> (f64, f64) {
+        let mask = self.capacity - 1;
+        let ht = self.half_taps as isize;
+        let cutoff = if self.current_ratio > 1.0 {
+            0.96 / self.current_ratio
+        } else {
+            0.96
+        };
+
+        let mut acc_l = 0.0;
+        let mut acc_r = 0.0;
+        let mut w_sum = 0.0;
+        let win_span = (self.half_taps * 2) as f64;
+
+        for k in (-ht + 1)..=ht {
+            let x = k as f64 - frac;
+            let idx = (center as isize + k).rem_euclid(self.capacity as isize) as usize & mask;
+
+            let sinc = if x.abs() < 1e-12 {
+                cutoff
+            } else {
+                let px = PI * x * cutoff;
+                px.sin() / (PI * x)
+            };
+
+            // 4-term Blackman-Harris window for > 92 dB sidelobe suppression
+            let u = (x + self.half_taps as f64) / win_span;
+            let win = if (0.0..=1.0).contains(&u) {
+                let a = 2.0 * PI * u;
+                0.35875 - 0.48829 * a.cos() + 0.14128 * (2.0 * a).cos() - 0.01168 * (3.0 * a).cos()
+            } else {
+                0.0
+            };
+
+            let w = sinc * win;
+            acc_l += self.ring_l[idx] * w;
+            acc_r += self.ring_r[idx] * w;
+            w_sum += w;
+        }
+
+        if w_sum.abs() > 1e-12 {
+            (acc_l / w_sum, acc_r / w_sum)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    pub fn available_frames(&self) -> usize {
+        self.available
+    }
+
+    pub fn xruns(&self) -> u64 {
+        self.xruns
+    }
+
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_ppm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asrc_tracks_100ppm_clock_drift_with_zero_xruns() {
+        // Simulate 10 seconds of 48 kHz streaming where virtual input clock runs +100 ppm faster than DAC
+        let block = 256usize;
+        let mut asrc = AdaptiveAsrcStereo::new(48_000.0, 48_000.0, 1024);
+
+        // Pre-fill ring to target level
+        let pre = vec![0.0; 1024];
+        asrc.push_input(&pre, &pre);
+
+        let mut in_phase = 0.0_f64;
+        let mut in_buf_l = Vec::with_capacity(block + 4);
+        let mut in_buf_r = Vec::with_capacity(block + 4);
+        let mut out_l = vec![0.0; block];
+        let mut out_r = vec![0.0; block];
+
+        let mut frac_in_frames = 0.0_f64;
+        let drift_factor = 1.0 + 100e-6; // +100 ppm
+
+        for _ in 0..1875 {
+            // 1875 * 256 = 480,000 samples = 10 seconds
+            frac_in_frames += block as f64 * drift_factor;
+            let n_in = frac_in_frames.floor() as usize;
+            frac_in_frames -= n_in as f64;
+
+            in_buf_l.clear();
+            in_buf_r.clear();
+            for _ in 0..n_in {
+                let s = 0.5 * (2.0 * PI * 1000.0 * in_phase / (48_000.0 * drift_factor)).sin();
+                in_buf_l.push(s);
+                in_buf_r.push(s);
+                in_phase += 1.0;
+            }
+            asrc.push_input(&in_buf_l, &in_buf_r);
+            asrc.pull_output(&mut out_l, &mut out_r);
+        }
+
+        assert_eq!(asrc.xruns(), 0, "ASRC should produce 0 xruns under +100 ppm drift");
+        // Controller should have converged near +100 ppm
+        assert!(
+            (asrc.drift_ppm() - 100.0).abs() < 35.0,
+            "expected drift tracking ~+100 ppm, got {:.1} ppm",
+            asrc.drift_ppm()
+        );
+        // Output amplitude preserved
+        let pk = out_l.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+        assert!((pk - 0.5).abs() < 0.02, "expected sine peak ~0.5, got {pk:.4}");
+    }
+}

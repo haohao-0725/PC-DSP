@@ -4,4 +4,4 @@
 
 | ID | 標題 | 狀態 | Phase | 最後更新 |
 | --- | --- | --- | --- | --- |
-| *（尚無正式 Spec，待 Phase 0 規劃確認後建立 `SPEC-0001`）* | — | — | — | — |
+| [SPEC-0001](SPEC-0001-core-dsp-and-acoustics.md) | 核心 64-bit DSP 引擎、聲學量測演算法、AutoEQ 與 CLI 驗證工具 | `done` | 1 | 2026-12-28 |

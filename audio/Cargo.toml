@@ -1,0 +1,16 @@
+[package]
+name = "pcdsp-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native 64-bit lock-free real-time DSP engine, ASRC routing, measurement capture, NAM inference, and plugin hosting for PC-DSP"
+
+[dependencies]
+cpal.workspace = true
+ebur128.workspace = true
+hound.workspace = true
+pcdsp-core.workspace = true
+realfft.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+thiserror.workspace = true

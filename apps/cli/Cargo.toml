@@ -1,0 +1,16 @@
+[package]
+name = "pcdsp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI diagnostic, offline acoustic calibration, and regression tool for PC-DSP"
+
+[[bin]]
+name = "pcdsp-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pcdsp-audio.workspace = true
+pcdsp-core.workspace = true
+serde_json.workspace = true

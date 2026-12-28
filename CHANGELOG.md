@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
 ### Added
 - Phase 0：建立 `PC-DSP` 本地專案目錄架構、Git hooks（`.githooks/`）、跨平台設定腳本（`scripts/`）與專案 skills（含 `unslop` 與 `ui-ux-pro-max`）。
 - Phase 0：完成產品願景、系統架構（64-bit DAG 串並列節點引擎、切換音量保護、可解鎖式物理護欄、原生 Linkwitz Transform）、UI 設計方向、術語表、開發規範、定案 ADR（ADR-0001 至 ADR-0004）與 Phase 1–6 分階段路線圖。
+- Phase 1（`pcdsp-core`）：純 Rust 零 IO 64-bit 濾波庫（RBJ TDF-II、SVF、Vicanek Analog-Matched、原生 Linkwitz Transform、Linkwitz-Riley 分頻、FIR 最小／線性／混合相位設計）、DAG 串並列路由驗證、Switch Volume Guard、Farina ESS 反捲積（IR / FR / Phase / MinPhase / Group Delay / CSD / THD / Dual-FFT Coherence）、可解鎖護欄 AutoEQ 求解器，以及 Dayton EMM-6 `.txt` 與泛用濾波設定檔剖析器。
+- Phase 1（`pcdsp-audio` + `pcdsp-cli`）：無鎖零配置 64-bit DAG 執行引擎、分區重疊保留 FIR 捲積器、Studio Compressor、4x 超取樣 Lookahead True-Peak 限幅器、等功率交叉淡變、連續時間臨界阻尼 PI 64-bit ASRC、即時訊號產生器、遙測分析器、裝置列舉與離線模擬閉環校正 CLI（23 項自動化單元測試全過）。

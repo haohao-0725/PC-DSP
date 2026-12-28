@@ -1,0 +1,12 @@
+[package]
+name = "pcdsp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure zero-IO 64-bit DSP math, DAG routing topology, acoustic measurement algorithms, and AutoEQ solver for PC-DSP"
+
+[dependencies]
+realfft.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,257 @@
+use std::fs;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use pcdsp_audio::{
+    asrc::AdaptiveAsrcStereo,
+    devices::list_audio_inventory,
+    offline::{render_wav_offline, run_simulated_closed_loop_calibration},
+};
+use pcdsp_core::{
+    acoustic::EssConfig,
+    autoeq::AutoEqConfig,
+    codec::{export_generic_filter_txt, parse_generic_filter_txt, MicCalibration},
+    model::{Profile, TargetCurve},
+};
+
+#[derive(Parser)]
+#[command(name = "pcdsp-cli", version, about = "PC-DSP diagnostic, acoustic calibration & offline verification CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Enumerate OS audio input/output devices (WASAPI / CoreAudio) and virtual device hints.
+    Devices,
+
+    /// Run a complete simulated DIY sealed coaxial speaker closed-loop calibration test.
+    SimulateCalibration {
+        /// Optional path to a microphone calibration file (e.g., Dayton EMM-6 .txt).
+        #[arg(long)]
+        mic_cal: Option<PathBuf>,
+        /// Max PEQ bands for AutoEQ.
+        #[arg(long, default_value_t = 10)]
+        max_bands: usize,
+        /// Unlock physical safety guardrails for expert comparison.
+        #[arg(long, default_value_t = false)]
+        unlock_guardrails: bool,
+    },
+
+    /// Run a deterministic ASRC clock-drift soak test (simulating virtual device <-> DAC drift).
+    AsrcSoak {
+        /// Simulated clock drift in ppm (e.g. 100.0 for +100 ppm).
+        #[arg(long, default_value_t = 100.0)]
+        drift_ppm: f64,
+        /// Duration to simulate in seconds.
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+    },
+
+    /// Parse and inspect a generic/REW filter text file and report headroom & band summary.
+    ImportEq {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+    },
+
+    /// Export a factory profile to generic text filter parameters.
+    ExportFactory {
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+    },
+
+    /// Offline 64-bit render a WAV file through a .pcdsp JSON profile (or default DIY LT40 profile).
+    Render {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Devices => {
+            let inv = list_audio_inventory()?;
+            println!("Audio Host: {}", inv.host_name);
+            println!("\n=== Inputs ({}) ===", inv.inputs.len());
+            for d in &inv.inputs {
+                println!(
+                    "  {} [{} ch @ {} Hz]{}{}",
+                    d.name,
+                    d.max_channels,
+                    d.default_sample_rate_hz,
+                    if d.is_default { " [DEFAULT]" } else { "" },
+                    if d.is_virtual_hint { " [VIRTUAL]" } else { "" }
+                );
+            }
+            println!("\n=== Outputs ({}) ===", inv.outputs.len());
+            for d in &inv.outputs {
+                println!(
+                    "  {} [{} ch @ {} Hz]{}{}",
+                    d.name,
+                    d.max_channels,
+                    d.default_sample_rate_hz,
+                    if d.is_default { " [DEFAULT]" } else { "" },
+                    if d.is_virtual_hint { " [VIRTUAL]" } else { "" }
+                );
+            }
+        }
+        Commands::SimulateCalibration {
+            mic_cal,
+            max_bands,
+            unlock_guardrails,
+        } => {
+            let cal = if let Some(path) = mic_cal {
+                let text = fs::read_to_string(&path)?;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mic.cal");
+                Some(MicCalibration::parse_str(name, &text)?)
+            } else {
+                None
+            };
+
+            let profile = Profile::factory_diy_coaxial_monitor();
+            let ess_cfg = EssConfig {
+                sample_rate_hz: 48_000,
+                start_hz: 25.0,
+                end_hz: 18_000.0,
+                duration_s: 2.0,
+                level_dbfs: -12.0,
+                include_timing_chirp: false,
+            };
+            let mut autoeq_cfg = AutoEqConfig {
+                sample_rate_hz: 48_000.0,
+                max_bands,
+                min_freq_hz: 45.0,
+                max_freq_hz: 15_000.0,
+                target_curve: TargetCurve::Flat,
+                ..Default::default()
+            };
+            autoeq_cfg.guardrails.expert_unlocked = unlock_guardrails;
+
+            let report = run_simulated_closed_loop_calibration(
+                &profile,
+                &ess_cfg,
+                &autoeq_cfg,
+                cal.as_ref(),
+            )?;
+
+            println!("=== PC-DSP Simulated Closed-Loop Calibration ===");
+            println!(
+                "Arrival Delay: {:.2} ms ({:.1} cm) | SNR: {:.1} dB",
+                report.before_ir.arrival_ms, report.before_ir.distance_cm, report.before_ir.snr_db
+            );
+            println!(
+                "Predicted RMSE:  {:.2} dB -> {:.2} dB (Auto-Headroom: {:.2} dB)",
+                report.autoeq.rmse_before_db,
+                report.autoeq.rmse_after_db,
+                report.autoeq.auto_headroom_db
+            );
+            println!(
+                "Verified RMSE:   {:.2} dB -> {:.2} dB (Clipped: {})",
+                report.verified_rmse_before_db,
+                report.verified_rmse_after_db,
+                report.clipped_during_verify
+            );
+            println!(
+                "Midband THD:     {:.3}% -> {:.3}%",
+                report.before_thd.avg_thd_midband_percent,
+                report.after_thd.avg_thd_midband_percent
+            );
+            println!("Generated {} PEQ bands:", report.autoeq.bands.len());
+            for b in &report.autoeq.bands {
+                println!(
+                    "  {:>8}: {:>7.1} Hz | {:>+6.2} dB | Q {:.2}",
+                    b.id, b.freq_hz, b.gain_db, b.q
+                );
+            }
+        }
+        Commands::AsrcSoak { drift_ppm, seconds } => {
+            let block = 256usize;
+            let mut asrc = AdaptiveAsrcStereo::new(48_000.0, 48_000.0, 1024);
+            let pre = vec![0.0; 1024];
+            asrc.push_input(&pre, &pre);
+
+            let blocks = (seconds * 48_000) / block as u64;
+            let drift_factor = 1.0 + drift_ppm * 1e-6;
+            let mut frac = 0.0_f64;
+            let mut phase = 0.0_f64;
+            let mut in_buf = Vec::with_capacity(block + 4);
+            let mut out_l = vec![0.0; block];
+            let mut out_r = vec![0.0; block];
+
+            for _ in 0..blocks {
+                frac += block as f64 * drift_factor;
+                let n_in = frac.floor() as usize;
+                frac -= n_in as f64;
+                in_buf.clear();
+                for _ in 0..n_in {
+                    let s = 0.5
+                        * (2.0 * std::f64::consts::PI * 1000.0 * phase / (48_000.0 * drift_factor))
+                            .sin();
+                    in_buf.push(s);
+                    phase += 1.0;
+                }
+                asrc.push_input(&in_buf, &in_buf);
+                asrc.pull_output(&mut out_l, &mut out_r);
+            }
+
+            println!(
+                "ASRC Soak ({seconds}s @ {drift_ppm:+.1} ppm): xruns={}, tracked_drift={:+.2} ppm, fill={} frames",
+                asrc.xruns(),
+                asrc.drift_ppm(),
+                asrc.available_frames()
+            );
+        }
+        Commands::ImportEq { file, sample_rate } => {
+            let text = fs::read_to_string(&file)?;
+            let parsed = parse_generic_filter_txt(&text, sample_rate)?;
+            println!(
+                "Imported {} bands (Preamp: {:+.2} dB, Mono Sum: {})",
+                parsed.bands.len(),
+                parsed.preamp_db,
+                parsed.mono_sum
+            );
+            for b in &parsed.bands {
+                println!(
+                    "  {} | {:?} | {:.1} Hz | {:+.2} dB | Q {:.3}",
+                    b.id, b.filter_type, b.freq_hz, b.gain_db, b.q
+                );
+            }
+        }
+        Commands::ExportFactory { sample_rate } => {
+            let p = Profile::factory_diy_coaxial_monitor();
+            println!("{}", export_generic_filter_txt(&p, sample_rate));
+        }
+        Commands::Render {
+            input,
+            output,
+            profile,
+        } => {
+            let prof = if let Some(p_path) = profile {
+                let s = fs::read_to_string(p_path)?;
+                serde_json::from_str::<Profile>(&s)?
+            } else {
+                Profile::factory_diy_coaxial_monitor()
+            };
+            let (sr, frames, peak_db) = render_wav_offline(&input, &output, &prof)?;
+            println!(
+                "Rendered {} frames @ {} Hz (Peak: {:.2} dBFS) -> {}",
+                frames,
+                sr,
+                peak_db,
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
