@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.1"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.2"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.1</string>
-            <key>CFBundleVersion</key><string>1.1.1</string>
+            <key>CFBundleShortVersionString</key><string>1.1.2</string>
+            <key>CFBundleVersion</key><string>1.1.2</string>
           </dict>
           </plist>
           EOF
@@ -227,7 +227,7 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.1 重大修復與優化
+          ### ✨ v1.1.2 重大修復與優化
           - **修復 macOS 輸入無訊號與麥克風權限**：補齊 `Info.plist`（`NSMicrophoneUsageDescription`）與 `Entitlements.plist`（`com.apple.security.device.audio-input`），讓 macOS 正常彈出權限提示並接收 `PC-DSP Audio` / `BlackHole` / `EMM-6` 音訊。
           - **重寫並實測驗證 `PC-DSP Audio.driver`**：完整實作雙向 Input/Output 控制、65536 幀零延遲環狀迴路與單調時鐘，並於 macOS CI 通過真實 C 音訊迴路位元自測；同步修復 Bash 3.2 安裝腳本變數語法錯誤。
           - **macOS 自動橋接 `PC-DSP Audio` 輸入**：偵測到虛擬驅動時自動綁定輸入並排除實體輸出迴授，平常免手動切換輸入通道。

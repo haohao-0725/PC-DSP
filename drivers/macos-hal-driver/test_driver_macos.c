@@ -44,7 +44,9 @@ int main(int argc, char** argv) {
     AudioServerPlugInDriverRef drv =
         (AudioServerPlugInDriverRef)create_fn(kCFAllocatorDefault, kAudioServerPlugInTypeUUID);
     assert_true(drv != NULL, "PCDSPAudio_Create returned valid driver ref");
-    assert_true((*drv)->Initialize(drv, NULL) == kAudioHardwareNoError, "Initialize succeeded");
+    AudioServerPlugInHostInterface dummyHost;
+    memset(&dummyHost, 0, sizeof(dummyHost));
+    assert_true((*drv)->Initialize(drv, &dummyHost) == kAudioHardwareNoError, "Initialize succeeded");
 
     /* Verify PlugIn exposes 1 device */
     AudioObjectPropertyAddress addr = {
