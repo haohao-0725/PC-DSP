@@ -8,6 +8,7 @@ use pcdsp_audio::{
         MeasurementCaptureResult, SweepCaptureRequest,
     },
     meter::TelemetrySnapshot,
+    nam::{load_fir_wav_taps, NamModelInfo, NamStereoProcessor},
     routing::{RoutingConfig, RoutingStatus},
 };
 use pcdsp_core::{
@@ -532,6 +533,38 @@ pub fn run_dual_fft_check(
         output_channel_start,
     )
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn inspect_nam_model(file_path: String) -> Result<NamModelInfo, String> {
+    NamStereoProcessor::inspect_file(std::path::Path::new(&file_path)).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedFirWav {
+    pub label: String,
+    pub sample_rate_hz: u32,
+    pub taps_l: Vec<f64>,
+    pub taps_r: Vec<f64>,
+}
+
+#[tauri::command]
+pub fn load_fir_wav(file_path: String) -> Result<LoadedFirWav, String> {
+    let p = std::path::Path::new(&file_path);
+    let (taps_l, taps_r, sample_rate_hz) =
+        load_fir_wav_taps(p, 16384).map_err(|e| e.to_string())?;
+    let label = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("impulse.wav")
+        .to_string();
+    Ok(LoadedFirWav {
+        label,
+        sample_rate_hz,
+        taps_l,
+        taps_r,
+    })
 }
 
 #[tauri::command]

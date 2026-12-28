@@ -119,6 +119,8 @@ pub fn run() {
             commands::compute_calibration_autoeq,
             commands::apply_and_verify_calibration,
             commands::run_dual_fft_check,
+            commands::inspect_nam_model,
+            commands::load_fir_wav,
             commands::quit_app,
         ])
         .run(tauri::generate_context!())

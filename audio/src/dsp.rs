@@ -15,7 +15,7 @@ use pcdsp_core::{
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex64;
 
-use crate::AudioError;
+use crate::{nam::NamStereoProcessor, AudioError};
 
 /// Stereo 64-bit biquad processor (zero heap allocation during processing).
 #[derive(Debug, Clone)]
@@ -569,6 +569,7 @@ enum RuntimeProcessor {
     DelayAlign(DelayLineStereo),
     Compressor(StudioCompressor),
     TriodeFallback(BuiltinTriodeStage),
+    NamNeural(Box<NamStereoProcessor>),
     TruePeakLimiter(TruePeakLimiter),
     Splitter {
         gain_linear: f64,
@@ -802,15 +803,34 @@ impl CompiledDspGraph {
                         *mix,
                     )),
                     NodeKind::NamModel {
+                        model_path,
                         input_drive_db,
                         output_trim_db,
                         wet_dry,
+                        oversampling,
                         ..
-                    } => RuntimeProcessor::TriodeFallback(BuiltinTriodeStage::new(
-                        *input_drive_db,
-                        *output_trim_db,
-                        *wet_dry,
-                    )),
+                    } => {
+                        if let Some(p_str) = model_path.as_ref().filter(|s| !s.is_empty()) {
+                            match NamStereoProcessor::from_file(
+                                std::path::Path::new(p_str),
+                                *input_drive_db,
+                                *output_trim_db,
+                                *wet_dry,
+                                *oversampling,
+                            ) {
+                                Ok(nam_proc) => RuntimeProcessor::NamNeural(Box::new(nam_proc)),
+                                Err(_) => RuntimeProcessor::TriodeFallback(
+                                    BuiltinTriodeStage::new(*input_drive_db, *output_trim_db, *wet_dry),
+                                ),
+                            }
+                        } else {
+                            RuntimeProcessor::TriodeFallback(BuiltinTriodeStage::new(
+                                *input_drive_db,
+                                *output_trim_db,
+                                *wet_dry,
+                            ))
+                        }
+                    }
                     NodeKind::ExternalPlugin { .. } => {
                         // Phase 5 attaches live external CLAP/VST3 processor here; safe bypass when absent.
                         RuntimeProcessor::Bypass
@@ -1050,6 +1070,13 @@ impl CompiledDspGraph {
                 RuntimeProcessor::TriodeFallback(triode) => {
                     for i in 0..n {
                         let (l, r) = triode.process(node.in0_l[i], node.in0_r[i]);
+                        node.out0_l[i] = l;
+                        node.out0_r[i] = r;
+                    }
+                }
+                RuntimeProcessor::NamNeural(nam) => {
+                    for i in 0..n {
+                        let (l, r) = nam.process(node.in0_l[i], node.in0_r[i]);
                         node.out0_l[i] = l;
                         node.out0_r[i] = r;
                     }

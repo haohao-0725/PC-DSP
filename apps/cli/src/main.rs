@@ -72,6 +72,13 @@ enum Commands {
         #[arg(long)]
         profile: Option<PathBuf>,
     },
+
+    /// Benchmark pure-Rust zero-alloc WaveNet .nam inference latency (in microseconds per 256-frame block).
+    NamBench {
+        /// Number of 256-frame stereo blocks to process.
+        #[arg(long, default_value_t = 200)]
+        blocks: usize,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -250,6 +257,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sr,
                 peak_db,
                 output.display()
+            );
+        }
+        Commands::NamBench { blocks } => {
+            // Standard compact WaveNet benchmark (channels=8, dilations=[1,2,4,8], gated=false)
+            let ch = 8usize;
+            let k = 3usize;
+            let dilations = [1usize, 2, 4, 8];
+            let per_layer = (ch * ch * k + ch) + ch + (ch * ch + ch);
+            let total_w = ch + dilations.len() * per_layer + (ch + 1);
+            let weights: Vec<f64> = (0..total_w).map(|i| ((i as f64 * 0.13).sin()) * 0.1).collect();
+            let json = serde_json::json!({
+                "version": "0.5.4",
+                "architecture": "WaveNet",
+                "sample_rate": 48000,
+                "config": {
+                    "layers": [{
+                        "input_size": 1,
+                        "condition_size": 1,
+                        "head_size": 1,
+                        "channels": ch,
+                        "kernel_size": k,
+                        "dilations": dilations,
+                        "activation": "Tanh",
+                        "gated": false,
+                        "head_bias": true
+                    }],
+                    "head_scale": 1.0
+                },
+                "weights": weights
+            })
+            .to_string();
+
+            let mut nam = pcdsp_audio::nam::NamStereoProcessor::from_json_str(
+                "bench_wavenet.nam",
+                &json,
+                0.0,
+                0.0,
+                1.0,
+                1,
+            )?;
+            let start = std::time::Instant::now();
+            let mut acc = 0.0_f64;
+            for b in 0..blocks {
+                for i in 0..256 {
+                    let x = 0.3 * ((b * 256 + i) as f64 * 0.05).sin();
+                    let (l, r) = nam.process(x, x);
+                    acc += l + r;
+                }
+            }
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let per_block_us = (elapsed_ms * 1000.0) / blocks.max(1) as f64;
+            let budget_us = (256.0 / 48_000.0) * 1_000_000.0;
+            println!(
+                "NAM WaveNet Bench ({} params, {} blocks x 256 stereo): {:.2} us/block (RT budget {:.0} us => {:.1}% CPU, checksum={:.4})",
+                nam.info.parameter_count,
+                blocks,
+                per_block_us,
+                budget_us,
+                (per_block_us / budget_us) * 100.0,
+                acc
             );
         }
     }

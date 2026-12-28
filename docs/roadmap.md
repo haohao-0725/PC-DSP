@@ -96,24 +96,20 @@ flowchart LR
 
 ---
 
-## Phase 4：進階模組化 DSP 機架 — FIR 捲積、2.1 分頻、動態處理與 `.nam` 真空管音色
+## Phase 4：進階模組化 DSP 機架 — FIR 捲積、2.1 分頻、動態處理與 `.nam` 真空管音色 ✅
 
-目標：補齊所有進階發燒與混音 DSP 能力，讓 PC-DSP 成為完整的系統級母帶與音色處理機架。
+詳見 [SPEC-0004](specs/SPEC-0004-nam-and-visual-node-graph.md)（`done`，`v0.4.0`）。
 
-- [ ] **分區低延遲 FIR 捲積器（Partitioned Overlap-Save FFT Convolver）**：
-  - 支援由量測結果自動生成最小相位／混合相位／線性相位 FIR 校正濾波器（4,096–16,384 taps）
-  - 支援載入外部 `.wav` 脈衝響應（IR），並清楚顯示總延遲（提供「零延遲 IIR 模式」與「高精度 FIR 模式」一鍵切換）
-- [ ] **2.0 / 2.1 低頻管理與分頻矩陣**：
-  - 支援單聲道超低音匯流（Mono Sub Sum）+ Linkwitz-Riley HPF/LPF 分頻（12/24/48 dB/oct）
-  - 逐聲道距離延遲（`ms` / `cm`）與極性反轉，搭配掃頻相位對齊輔助檢視主喇叭與超低音交越點疊加狀態
-- [ ] **內建母帶級動態處理模組**：
-  - VCA / RMS Compressor（Threshold、Ratio、Attack、Release、Soft Knee、Auto-Makeup、Sidechain HPF、GR 表頭）
-  - 強化版 4x 超取樣 Lookahead True-Peak Limiter
-- [ ] **原生 `.nam`（Neural Amp Modeler）真空管／類比染色引擎**：
-  - 純 Rust 無配置即時載入與推論標準 `.nam` 模型（支援 WaveNet 與 LSTM 架構）
-  - 提供 Input Drive、Output Trim（自動響度匹配選項）、Wet/Dry 混合比例、選用 2x/4x 超取樣抗混疊，以及 `.nam` 常用清單管理
-- [ ] **可拖曳重排之模組化 DSP 機架介面**：
-  - 自由拖曳模組順序、單模組 Bypass、A/B 雙暫存槽即時盲測比較
+- [x] **分區低延遲 FIR 捲積器（Partitioned Overlap-Save FFT Convolver）**：
+  - 支援由量測結果自動生成最小相位／混合相位／線性相位 FIR 校正濾波器，並支援載入外部 `.wav` 脈衝響應（IR）
+- [x] **2.0 / 2.1 低頻管理與分頻矩陣**：
+  - 支援單聲道超低音匯流（Mono Sub Sum）+ Linkwitz-Riley / Butterworth 分頻（12/24/48 dB/oct）、逐聲道距離延遲（`ms` / `cm`）與極性反轉
+- [x] **內建母帶級動態處理模組**：
+  - VCA / RMS Compressor（Threshold、Ratio、Attack、Release、Soft Knee、Auto-Makeup、Sidechain HPF、Mix）與 4x 超取樣 Lookahead True-Peak Limiter
+- [x] **原生 `.nam`（Neural Amp Modeler）真空管／類比染色引擎**：
+  - 純 Rust 無配置即時載入與推論標準 `.nam` 模型（完整支援 WaveNet 膨脹卷積與 LSTM 架構）、Input Drive、Output Trim、Wet/Dry、2x 抗混疊超取樣與 DC 阻隔
+- [x] **圖形化串並列節點路由畫布（Visual DAG Node Graph）**：
+  - 支援拖曳節點、平滑 Bézier 串列與並列連線（自動防循環驗證）、一鍵插入並列 NAM 分支、單節點 Bypass、A/B 雙槽即時盲測與精簡條列檢視切換
 
 **Phase 4 驗收標準**：在 48 kHz / 256 samples 下同時掛載 AutoEQ + FIR（或 PEQ）+ Compressor + `.nam` 真空管模型 + Limiter，音訊執行緒零 Xrun 且 CPU 使用率維持於低負載區間。
 
