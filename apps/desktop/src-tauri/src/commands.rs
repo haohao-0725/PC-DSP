@@ -8,7 +8,10 @@ use pcdsp_audio::{
         MeasurementCaptureResult, SweepCaptureRequest,
     },
     meter::TelemetrySnapshot,
-    nam::{load_fir_wav_taps, NamModelInfo, NamStereoProcessor},
+    nam::{
+        list_bundled_nam_models, load_fir_wav_taps, BundledNamModel, NamModelInfo,
+        NamStereoProcessor,
+    },
     plugin_host::{scan_system_plugins, PluginScanReport},
     routing::{RoutingConfig, RoutingStatus},
 };
@@ -18,7 +21,7 @@ use pcdsp_core::{
     codec::{export_generic_filter_txt, parse_generic_filter_txt, MicCalibration},
     filter::{eval_chain_curves, ChannelMask},
     log_freq_grid,
-    model::{NodeKind, PhysicalWarning, Profile},
+    model::{NodeKind, OutputGroup, PhysicalWarning, Profile},
     safety::SwitchGuardDecision,
 };
 use serde::Serialize;
@@ -202,6 +205,71 @@ pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<Prof
     }
     save_workspace(&g.workspace)?;
     Ok(profile)
+}
+
+#[tauri::command]
+pub fn create_profile(
+    name: String,
+    output_group: OutputGroup,
+    template: String,
+    state: State<'_, AppState>,
+) -> Result<Profile, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("請輸入預設名稱".to_string());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let id = format!("profile-{stamp}");
+    let created = Profile::create_custom(id, clean_name.to_string(), output_group, &template);
+
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    let prev = g.active_profile();
+    g.workspace.profiles.push(created.clone());
+    g.workspace.active_profile_id = created.id.clone();
+    let _ = g.engine.swap_profile(&prev, &created);
+    save_workspace(&g.workspace)?;
+    g.sync_active_profile_file();
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn rename_profile(
+    profile_id: String,
+    new_name: String,
+    output_group: Option<OutputGroup>,
+    state: State<'_, AppState>,
+) -> Result<Profile, String> {
+    let clean_name = new_name.trim();
+    if clean_name.is_empty() {
+        return Err("預設名稱不可為空".to_string());
+    }
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    let updated = {
+        let slot = g
+            .workspace
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| "找不到指定的預設".to_string())?;
+        slot.name = clean_name.to_string();
+        if let Some(og) = output_group {
+            slot.output_group = og;
+        }
+        slot.clone()
+    };
+    save_workspace(&g.workspace)?;
+    if g.workspace.active_profile_id == updated.id {
+        g.sync_active_profile_file();
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn list_bundled_nams() -> Vec<BundledNamModel> {
+    list_bundled_nam_models()
 }
 
 #[tauri::command]

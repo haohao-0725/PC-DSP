@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { RotateCcw, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import type { TelemetrySnapshot } from '../lib/types';
 
@@ -21,6 +22,35 @@ function meterColor(db: number): string {
   return '#34c77b';
 }
 
+/**
+ * Musical piecewise studio fader mapping (`-60..+6 dB` <-> `0..1`):
+ * Gives fine resolution around 0 dB while aligning EVERY tick label pixel-accurately with the thumb.
+ */
+function faderDbToNorm(db: number): number {
+  const v = Math.max(-60, Math.min(6, db));
+  if (v <= -24) return ((v + 60) / 36) * 0.34;
+  if (v <= 0) return 0.34 + ((v + 24) / 24) * 0.48; // 0 dB sits exactly at 82%
+  return 0.82 + (v / 6) * 0.18;
+}
+
+function faderNormToDb(norm: number): number {
+  const t = Math.max(0, Math.min(1, norm));
+  let db: number;
+  if (t <= 0.34) db = -60 + (t / 0.34) * 36;
+  else if (t <= 0.82) db = -24 + ((t - 0.34) / 0.48) * 24;
+  else db = ((t - 0.82) / 0.18) * 6;
+  const snapped = Math.round(db * 2) / 2;
+  return Math.abs(snapped) < 0.26 ? 0 : snapped;
+}
+
+const FADER_TICKS = [
+  { db: -60, label: '-60' },
+  { db: -24, label: '-24' },
+  { db: -12, label: '-12' },
+  { db: 0, label: '0', highlight: true },
+  { db: 6, label: '+6' },
+];
+
 function VerticalBar({ label, db }: { label: string; db: number }) {
   const pct = dbToPercent(db);
   return (
@@ -33,7 +63,6 @@ function VerticalBar({ label, db }: { label: string; db: number }) {
             backgroundColor: meterColor(db),
           }}
         />
-        {/* -6 dB and -12 dB reference ticks */}
         <div className="absolute left-0 right-0 bottom-[90%] h-px bg-[rgba(236,239,244,0.18)]" />
         <div className="absolute left-0 right-0 bottom-[80%] h-px bg-[rgba(236,239,244,0.12)]" />
         <div className="absolute left-0 right-0 bottom-[60%] h-px bg-[rgba(236,239,244,0.08)]" />
@@ -51,7 +80,18 @@ export function MeterRack({
   onMasterGainChange,
   onToggleMute,
 }: MeterRackProps) {
+  const faderTrackRef = useRef<HTMLDivElement | null>(null);
   const fmtDb = (v: number) => (v <= -99 ? '-∞' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
+
+  const thumbNorm = faderDbToNorm(masterGainDb);
+
+  const updateFromClientX = (clientX: number) => {
+    const el = faderTrackRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const norm = (clientX - rect.left) / Math.max(1, rect.width);
+    onMasterGainChange(faderNormToDb(norm));
+  };
 
   return (
     <aside className="w-52 shrink-0 bg-[#14171c] border-l border-[rgba(236,239,244,0.08)] p-3 flex flex-col justify-between gap-3 select-none overflow-y-auto">
@@ -131,7 +171,7 @@ export function MeterRack({
         </div>
       </div>
 
-      {/* Bottom: Master Volume Trim & Mute */}
+      {/* Bottom: Calibrated Master Volume Fader (Exact Tick Alignment) + Single Mute Button */}
       <div className="bg-[#171a1f] border border-[rgba(236,239,244,0.08)] rounded p-2.5 space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-medium text-[#a0a8b4]">主輸出微調</span>
@@ -150,35 +190,91 @@ export function MeterRack({
           </div>
         </div>
 
-        <input
-          type="range"
-          min={-60}
-          max={6}
-          step={0.5}
-          value={masterGainDb}
-          onChange={(e) => onMasterGainChange(Number(e.target.value))}
-          aria-label="主輸出音量微調 (dB)"
-          className="w-full cursor-pointer"
-        />
+        {/* Precision custom horizontal studio fader so 0 dB tick & thumb align pixel-perfectly */}
+        <div className="px-1.5 pt-1 pb-4">
+          <div
+            ref={faderTrackRef}
+            role="slider"
+            tabIndex={0}
+            aria-label="主輸出音量微調 (dB)"
+            aria-valuemin={-60}
+            aria-valuemax={6}
+            aria-valuenow={masterGainDb}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              updateFromClientX(e.clientX);
+            }}
+            onPointerMove={(e) => {
+              if (e.buttons === 1) updateFromClientX(e.clientX);
+            }}
+            onDoubleClick={() => onMasterGainChange(0)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                onMasterGainChange(Math.min(6, masterGainDb + 0.5));
+              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                e.preventDefault();
+                onMasterGainChange(Math.max(-60, masterGainDb - 0.5));
+              } else if (e.key === '0') {
+                onMasterGainChange(0);
+              }
+            }}
+            className="relative h-5 flex items-center cursor-ew-resize"
+          >
+            {/* Track background */}
+            <div className="w-full h-1.5 rounded-full bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+              <div
+                className="h-full bg-[#38bdf8]"
+                style={{ width: `${thumbNorm * 100}%` }}
+              />
+            </div>
 
-        <div className="flex justify-between font-mono-num text-[10px] text-[#737c8a]">
-          <span>-60</span>
-          <span>-24</span>
-          <span className="text-[#38bdf8]">0</span>
-          <span>+6</span>
+            {/* Tick marks and aligned labels */}
+            {FADER_TICKS.map((t) => {
+              const p = faderDbToNorm(t.db) * 100;
+              return (
+                <div
+                  key={t.db}
+                  style={{ left: `${p}%` }}
+                  className="pointer-events-none absolute top-3.5 -translate-x-1/2 flex flex-col items-center"
+                >
+                  <span
+                    className={`w-px h-1.5 ${
+                      t.highlight ? 'bg-[#38bdf8]' : 'bg-[rgba(236,239,244,0.22)]'
+                    }`}
+                  />
+                  <span
+                    className={`font-mono-num text-[9px] leading-none mt-0.5 ${
+                      t.highlight ? 'text-[#38bdf8] font-semibold' : 'text-[#737c8a]'
+                    }`}
+                  >
+                    {t.label}
+                  </span>
+                </div>
+              );
+            })}
+
+            {/* Machined thumb centered strictly at thumbNorm * 100% */}
+            <div
+              style={{ left: `${thumbNorm * 100}%` }}
+              className="pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#eceff4] border-2 border-[#38bdf8] shadow"
+            />
+          </div>
         </div>
 
         <button
           type="button"
           onClick={onToggleMute}
+          title="靜音主輸出 (快捷鍵 M)"
           className={`w-full py-1.5 rounded text-xs font-medium flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
             muted
               ? 'bg-[#e5484d]/20 border-[#e5484d]/50 text-[#e5484d]'
-              : 'bg-[#20242b] border-[rgba(236,239,244,0.1)] text-[#eceff4] hover:border-[rgba(236,239,244,0.2)]'
+              : 'bg-[#20242b] border-[rgba(236,239,244,0.1)] text-[#eceff4] hover:border-[rgba(236,239,244,0.22)]'
           }`}
         >
           {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
           <span>{muted ? '解除靜音' : '靜音主輸出'}</span>
+          <span className="dsp-keycap">M</span>
         </button>
       </div>
     </aside>

@@ -17,6 +17,71 @@ pub struct NamModelInfo {
     pub parameter_count: usize,
 }
 
+/// Real open-source community `.nam` capture bundled directly into PC-DSP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundledNamModel {
+    pub uri: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub source: String,
+    pub architecture: String,
+    pub parameter_count: usize,
+}
+
+const BUNDLED_EL84_NAM: &str =
+    include_str!("../assets/nam/EL84_Tube_PowerAmp_Feather.nam");
+const BUNDLED_TWINVERB_NAM: &str =
+    include_str!("../assets/nam/Fender_TwinVerb_Clean_Tube.nam");
+const BUNDLED_DELUXE_NAM: &str =
+    include_str!("../assets/nam/Tone3000_Deluxe_Tube.nam");
+
+/// Resolve a `builtin://...` URI to an embedded real community `.nam` JSON string.
+pub fn resolve_bundled_nam_json(uri: &str) -> Option<(&'static str, &'static str)> {
+    match uri {
+        "builtin://EL84_Tube_PowerAmp_Feather.nam" => {
+            Some(("EL84_Tube_PowerAmp_Feather.nam", BUNDLED_EL84_NAM))
+        }
+        "builtin://Fender_TwinVerb_Clean_Tube.nam" => {
+            Some(("Fender_TwinVerb_Clean_Tube.nam", BUNDLED_TWINVERB_NAM))
+        }
+        "builtin://Tone3000_Deluxe_Tube.nam" => {
+            Some(("Tone3000_Deluxe_Tube.nam", BUNDLED_DELUXE_NAM))
+        }
+        _ => None,
+    }
+}
+
+/// List all real community `.nam` captures bundled inside PC-DSP.
+pub fn list_bundled_nam_models() -> Vec<BundledNamModel> {
+    vec![
+        BundledNamModel {
+            uri: "builtin://EL84_Tube_PowerAmp_Feather.nam".into(),
+            display_name: "EL84 真空管後級（無箱體全頻 · 推薦監聽）".into(),
+            subtitle: "Friedman DSM EL84 Power Amp (MV6 Feather) — 低 CPU、全頻溫暖偶次諧波".into(),
+            source: "GitHub: pelennor2170/NAM_models (Sascha S)".into(),
+            architecture: "WaveNet (Feather)".into(),
+            parameter_count: 3026,
+        },
+        BundledNamModel {
+            uri: "builtin://Fender_TwinVerb_Clean_Tube.nam".into(),
+            display_name: "Fender Twin Reverb 乾淨真空管".into(),
+            subtitle: "經典美式清音真空管音色（Norm Bright），適合並列 15–30% 混音染色".into(),
+            source: "GitHub: pelennor2170/NAM_models (Tim R)".into(),
+            architecture: "WaveNet (Standard)".into(),
+            parameter_count: 13802,
+        },
+        BundledNamModel {
+            uri: "builtin://Tone3000_Deluxe_Tube.nam".into(),
+            display_name: "Tone3000 Deluxe 經典真空管".into(),
+            subtitle: "Tone3000 官方開源清音真空管採樣，中頻圓潤飽滿".into(),
+            source: "GitHub: tone-3000/nam-wasm (deluxe.nam)".into(),
+            architecture: "WaveNet (Standard)".into(),
+            parameter_count: 13802,
+        },
+    ]
+}
+
 #[derive(Debug, Deserialize)]
 struct NamFileRaw {
     #[serde(default)]
@@ -609,6 +674,17 @@ impl NamStereoProcessor {
         wet_dry: f64,
         oversampling: u8,
     ) -> Result<Self, AudioError> {
+        let path_str = path.to_string_lossy();
+        if let Some((name, embedded_json)) = resolve_bundled_nam_json(&path_str) {
+            return Self::from_json_str(
+                name,
+                embedded_json,
+                input_drive_db,
+                output_trim_db,
+                wet_dry,
+                oversampling,
+            );
+        }
         let json = fs::read_to_string(path)?;
         let name = path
             .file_name()
@@ -777,6 +853,30 @@ mod tests {
             let x = 0.3 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin();
             let (yl, yr) = nam.process(x, x);
             assert!(yl.is_finite() && yr.is_finite());
+        }
+    }
+
+    #[test]
+    fn bundled_real_community_nam_models_parse_and_process_cleanly() {
+        for model in list_bundled_nam_models() {
+            let mut proc = NamStereoProcessor::from_file(
+                Path::new(&model.uri),
+                0.0,
+                0.0,
+                1.0,
+                1,
+            )
+            .expect("bundled real .nam should parse");
+            assert_eq!(proc.info.architecture, "WaveNet");
+            assert_eq!(proc.info.parameter_count, model.parameter_count);
+            let mut energy = 0.0;
+            for i in 0..512 {
+                let x = 0.25 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin();
+                let (yl, yr) = proc.process(x, x);
+                assert!(yl.is_finite() && yr.is_finite(), "non-finite sample in {}", model.uri);
+                energy += yl * yl;
+            }
+            assert!(energy > 1e-6, "bundled model {} produced silence", model.uri);
         }
     }
 }

@@ -5,10 +5,15 @@ use pcdsp_audio::routing::RoutingConfig;
 use pcdsp_core::model::Profile;
 use serde::{Deserialize, Serialize};
 
+/// Current schema version for `workspace.json` (`2` = camelCase enum fields + bundled real NAM captures).
+pub const WORKSPACE_SCHEMA_VERSION: u32 = 2;
+
 /// Persisted application library and preferences stored in the user's config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedWorkspace {
+    #[serde(default)]
+    pub schema_version: u32,
     pub active_profile_id: String,
     pub profiles: Vec<Profile>,
     pub routing: RoutingConfig,
@@ -19,13 +24,14 @@ pub struct PersistedWorkspace {
 
 impl Default for PersistedWorkspace {
     fn default() -> Self {
+        // Bypass is now a single dedicated global button in TopHardwareBar (no duplicate Bypass profile).
         let profiles = vec![
             Profile::factory_diy_coaxial_monitor(),
             Profile::factory_headphones_reference(),
             Profile::factory_parallel_tube_nam(),
-            Profile::factory_bypass(),
         ];
         Self {
+            schema_version: WORKSPACE_SCHEMA_VERSION,
             active_profile_id: profiles[0].id.clone(),
             profiles,
             routing: RoutingConfig::default(),
@@ -80,7 +86,7 @@ pub fn load_workspace() -> PersistedWorkspace {
     let path = workspace_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(ws) = serde_json::from_str::<PersistedWorkspace>(&raw) {
-            if !ws.profiles.is_empty() {
+            if ws.schema_version >= WORKSPACE_SCHEMA_VERSION && !ws.profiles.is_empty() {
                 return ws;
             }
         }

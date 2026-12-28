@@ -203,7 +203,7 @@ pub enum ChannelMask {
 
 /// Supported parametric and acoustic filter types.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum FilterType {
     Peaking,
     LowShelf,
