@@ -38,7 +38,7 @@ export const api = {
   createProfile: (
     name: string,
     outputGroup: OutputGroup,
-    template: 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
+    template: 'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
   ) => invoke<Profile>('create_profile', { name, outputGroup, template }),
   renameProfile: (profileId: string, newName: string, outputGroup?: OutputGroup) =>
     invoke<Profile>('rename_profile', { profileId, newName, outputGroup: outputGroup ?? null }),
@@ -63,6 +63,7 @@ export const api = {
   updateTrayPreference: (minimizeToTrayOnClose: boolean) =>
     invoke<void>('update_tray_preference', { minimizeToTrayOnClose }),
   getTelemetry: () => invoke<TelemetrySnapshot>('get_telemetry'),
+  resetXruns: () => invoke<void>('reset_xruns'),
   runCalibrationSweep: (
     request: SweepCaptureRequest,
     smoothing: SmoothingMode,

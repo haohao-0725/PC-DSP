@@ -5,8 +5,8 @@ use pcdsp_audio::routing::RoutingConfig;
 use pcdsp_core::model::Profile;
 use serde::{Deserialize, Serialize};
 
-/// Current schema version for `workspace.json` (`2` = camelCase enum fields + bundled real NAM captures).
-pub const WORKSPACE_SCHEMA_VERSION: u32 = 2;
+/// Current schema version for `workspace.json` (`3` = user's signature daily monitor preset + 512f default buffer).
+pub const WORKSPACE_SCHEMA_VERSION: u32 = 3;
 
 /// Persisted application library and preferences stored in the user's config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,11 +24,10 @@ pub struct PersistedWorkspace {
 
 impl Default for PersistedWorkspace {
     fn default() -> Self {
-        // Bypass is now a single dedicated global button in TopHardwareBar (no duplicate Bypass profile).
         let profiles = vec![
+            Profile::factory_user_daily_monitor(),
             Profile::factory_diy_coaxial_monitor(),
             Profile::factory_headphones_reference(),
-            Profile::factory_parallel_tube_nam(),
         ];
         Self {
             schema_version: WORKSPACE_SCHEMA_VERSION,

@@ -4,19 +4,34 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  AudioWaveform,
+  Clock,
   Download,
+  Flame,
+  Gauge,
+  GitFork,
   LayoutGrid,
   Lock,
+  LogIn,
   Maximize2,
+  Merge,
   Minimize2,
+  Plug,
   Plus,
   Power,
+  Redo2,
   Settings,
+  Shield,
+  SlidersHorizontal,
+  Speaker,
   Split,
   Trash2,
+  TrendingUp,
+  Undo2,
   Unlink,
   Unlock,
   Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -52,14 +67,29 @@ interface UnifiedStudioViewProps {
   telemetry: TelemetrySnapshot;
   routingStatus: RoutingStatus;
   bundledNams: BundledNamModel[];
-  onUpdateProfile: (updated: Profile) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onUpdateProfile: (updated: Profile, coalesce?: boolean) => void;
   onStatusMessage: (msg: string) => void;
   onOpenDeviceTestTab: () => void;
 }
 
-const NODE_W = 160;
-const NODE_H = 74;
+const NODE_H = 82;
 const PORT_R = 6;
+
+function getNodeWidth(kind: NodeKind): number {
+  if (kind.type === 'splitter' || kind.type === 'mixer') return 118;
+  if (kind.type === 'input' || kind.type === 'output') return 152;
+  return 176;
+}
+
+/** Exact port vertical center coordinate shared by BOTH HTML ports and SVG cables. */
+function getPortY(portIndex: number, isDual: boolean): number {
+  if (!isDual) return NODE_H / 2;
+  return portIndex === 0 ? 25 : 57;
+}
 
 type AddPreset =
   | 'calEq'
@@ -76,10 +106,10 @@ type AddPreset =
 
 const ADD_MENU_ITEMS: { id: AddPreset; label: string; desc: string; color: string }[] = [
   { id: 'calEq', label: '聲學校正 EQ', desc: '多段 PEQ 房間/喇叭校正', color: '#38bdf8' },
-  { id: 'toneEq', label: '個人調音 EQ', desc: '獨立口味微調不影響校正層', color: '#38bdf8' },
+  { id: 'toneEq', label: '個人調音 / 低頻厚度 EQ', desc: '獨立口味微調不影響校正層', color: '#38bdf8' },
   { id: 'compressor', label: 'Compressor 壓縮器', desc: '視覺化動態曲線與旋鈕', color: '#34c77b' },
   { id: 'limiter', label: 'True-Peak 限幅器', desc: '4x 超取樣磚牆防削波', color: '#34c77b' },
-  { id: 'nam', label: '真空管 NAM（串列）', desc: '實機 EL84/Fender 採樣', color: '#f59e0b' },
+  { id: 'nam', label: '真空管 NAM（串列）', desc: '實機 EL84 / EP-3 採樣', color: '#f59e0b' },
   { id: 'parallelNam', label: '真空管 NAM（並列染色）', desc: '乾聲直通 + 並列真空管混音', color: '#f59e0b' },
   { id: 'linkwitz', label: 'Linkwitz Transform', desc: '密封箱體低頻延伸專用', color: '#38bdf8' },
   { id: 'fir', label: 'FIR 脈衝捲積器', desc: '載入外部 .wav 脈衝響應', color: '#34c77b' },
@@ -87,12 +117,6 @@ const ADD_MENU_ITEMS: { id: AddPreset; label: string; desc: string; color: strin
   { id: 'delay', label: '時間對齊 / 極性', desc: '左右聲道毫秒與公分對齊', color: '#38bdf8' },
   { id: 'plugin', label: '外部外掛 (CLAP/VST3)', desc: '掛載本機 DAW 效果器', color: '#fb7185' },
 ];
-
-/** Exact port vertical center coordinate shared by BOTH HTML ports and SVG cables (zero misalignment!). */
-function getPortY(portIndex: number, isDual: boolean): number {
-  if (!isDual) return NODE_H / 2;
-  return portIndex === 0 ? 23 : 51;
-}
 
 function nodeAccent(kind: NodeKind): string {
   switch (kind.type) {
@@ -107,8 +131,45 @@ function nodeAccent(kind: NodeKind): string {
       return '#34c77b';
     case 'externalPlugin':
       return '#fb7185';
+    case 'splitter':
+    case 'mixer':
+      return '#f59e0b';
     default:
       return '#38bdf8';
+  }
+}
+
+function nodeIcon(kind: NodeKind, className = 'w-4 h-4 shrink-0') {
+  switch (kind.type) {
+    case 'input':
+      return <LogIn className={className} />;
+    case 'output':
+      return <Speaker className={className} />;
+    case 'preamp':
+      return <Volume2 className={className} />;
+    case 'linkwitzTransform':
+      return <TrendingUp className={className} />;
+    case 'calibrationEq':
+    case 'toneEq':
+      return <SlidersHorizontal className={className} />;
+    case 'firConvolver':
+      return <AudioWaveform className={className} />;
+    case 'crossoverSplit':
+      return <GitFork className={className} />;
+    case 'delayAlign':
+      return <Clock className={className} />;
+    case 'compressor':
+      return <Gauge className={className} />;
+    case 'namModel':
+      return <Flame className={className} />;
+    case 'externalPlugin':
+      return <Plug className={className} />;
+    case 'truePeakLimiter':
+      return <Shield className={className} />;
+    case 'splitter':
+      return <Split className={className} />;
+    case 'mixer':
+      return <Merge className={className} />;
   }
 }
 
@@ -141,9 +202,9 @@ function nodeTag(kind: NodeKind): string {
     case 'truePeakLimiter':
       return 'LIMITER';
     case 'splitter':
-      return 'SPLIT';
+      return '分流';
     case 'mixer':
-      return 'MIXER';
+      return '混音';
   }
 }
 
@@ -164,7 +225,6 @@ function autoLayoutNodes(nodes: DspNode[], edges: DspEdge[]): DspNode[] {
     if (!changed) break;
   }
 
-  // Ensure Output sits at the rightmost column cleanly
   const maxD = Math.max(1, ...Array.from(depth.values()));
   for (const n of nodes) {
     if (n.kind.type === 'output') depth.set(n.id, maxD);
@@ -179,15 +239,24 @@ function autoLayoutNodes(nodes: DspNode[], edges: DspEdge[]): DspNode[] {
     columns.set(col, list);
   }
 
+  // Compute variable column X positions respecting narrower splitter/mixer nodes!
+  const sortedCols = Array.from(columns.keys()).sort((a, b) => a - b);
+  const colX = new Map<number, number>();
+  let curX = 28;
+  for (const col of sortedCols) {
+    colX.set(col, curX);
+    const list = columns.get(col) ?? [];
+    const maxW = Math.max(...list.map((n) => getNodeWidth(n.kind)));
+    curX += maxW + 46;
+  }
+
   const posMap = new Map<string, { x: number; y: number }>();
   for (const [col, list] of columns.entries()) {
-    const totalH = list.length * NODE_H + (list.length - 1) * 30;
-    const startY = Math.max(24, Math.round((190 - totalH) / 2));
+    const x = colX.get(col) ?? 28;
+    const totalH = list.length * NODE_H + (list.length - 1) * 28;
+    const startY = Math.max(24, Math.round((205 - totalH) / 2));
     list.forEach((n, idx) => {
-      posMap.set(n.id, {
-        x: 28 + col * 205,
-        y: startY + idx * (NODE_H + 30),
-      });
+      posMap.set(n.id, { x, y: startY + idx * (NODE_H + 28) });
     });
   }
 
@@ -260,7 +329,7 @@ function makePresetNode(preset: Exclude<AddPreset, 'parallelNam'>, ts: number): 
         kind: {
           type: 'namModel',
           modelPath: 'builtin://EL84_Tube_PowerAmp_Feather.nam',
-          modelName: 'EL84 真空管後級（實機 NAM 採樣）',
+          modelName: 'EL84 真空管後級（清澈溫潤）',
           inputDriveDb: 0,
           outputTrimDb: 0,
           autoLoudnessMatch: true,
@@ -307,12 +376,21 @@ function makePresetNode(preset: Exclude<AddPreset, 'parallelNam'>, ts: number): 
   }
 }
 
+type ContextMenuState =
+  | { kind: 'node'; x: number; y: number; nodeId: string }
+  | { kind: 'edge'; x: number; y: number; edgeId: string }
+  | { kind: 'canvas'; x: number; y: number };
+
 export function UnifiedStudioView({
   profile,
   analysis,
   telemetry,
   routingStatus,
   bundledNams,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onUpdateProfile,
   onStatusMessage,
   onOpenDeviceTestTab,
@@ -336,11 +414,12 @@ export function UnifiedStudioView({
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [insertOnEdgeId, setInsertOnEdgeId] = useState<string | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [scanReport, setScanReport] = useState<PluginScanReport | null>(null);
   const [scanningPlugins, setScanningPlugins] = useState(false);
 
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<{ nodeId: string; dx: number; dy: number; moved: boolean } | null>(null);
+  const dragRef = useRef<{ nodeId: string; dx: number; dy: number } | null>(null);
 
   useEffect(() => {
     if (!profile.graph.nodes.some((n) => n.id === selectedNodeId)) {
@@ -348,33 +427,39 @@ export function UnifiedStudioView({
     }
   }, [profile.id, profile.graph.nodes, selectedNodeId, defaultNodeId]);
 
-  // Cancel wiring with Escape
   useEffect(() => {
-    if (!wiringFrom) return;
+    const closeMenus = () => setCtxMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setWiringFrom(null);
         setPointerPos(null);
+        setCtxMenu(null);
+        setAddMenuOpen(false);
+        setInsertOnEdgeId(null);
       }
     };
+    window.addEventListener('mousedown', closeMenus);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [wiringFrom]);
+    return () => {
+      window.removeEventListener('mousedown', closeMenus);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
 
   const selectedNode = profile.graph.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
-  const updateGraph = (nodes: DspNode[], edges: DspEdge[]) => {
-    onUpdateProfile({ ...profile, graph: { nodes, edges } });
+  const updateGraph = (nodes: DspNode[], edges: DspEdge[], coalesce = false) => {
+    onUpdateProfile({ ...profile, graph: { nodes, edges } }, coalesce);
   };
 
-  const updateSingleNode = (nodeId: string, updater: (n: DspNode) => DspNode) => {
+  const updateSingleNode = (nodeId: string, updater: (n: DspNode) => DspNode, coalesce = false) => {
     updateGraph(
       profile.graph.nodes.map((n) => (n.id === nodeId ? updater(n) : n)),
       profile.graph.edges,
+      coalesce,
     );
   };
 
-  /** Insert a preset node either onto a specific edge (midpoint click) or cleanly before Output. */
   const insertNode = (preset: AddPreset, targetEdgeId?: string) => {
     const ts = Date.now();
     let nodes = [...profile.graph.nodes];
@@ -403,7 +488,7 @@ export function UnifiedStudioView({
           kind: {
             type: 'namModel',
             modelPath: 'builtin://EL84_Tube_PowerAmp_Feather.nam',
-            modelName: 'EL84 真空管後級（實機 NAM 採樣）',
+            modelName: 'EL84 真空管後級（清澈溫潤）',
             inputDriveDb: 0,
             outputTrimDb: 0,
             autoLoudnessMatch: true,
@@ -411,7 +496,7 @@ export function UnifiedStudioView({
             oversampling: 1,
           },
         },
-        { id: mixId, label: '乾濕混音器', enabled: true, x: 760, y: 60, kind: { type: 'mixer', wetDry: 0.28, outputGainDb: 0 } },
+        { id: mixId, label: '乾濕混音', enabled: true, x: 760, y: 60, kind: { type: 'mixer', wetDry: 0.28, outputGainDb: 0 } },
       );
       edges = edges.filter((e) => e.id !== edge.id);
       edges.push(
@@ -426,6 +511,7 @@ export function UnifiedStudioView({
       setSelectedNodeId(namId);
       setAddMenuOpen(false);
       setInsertOnEdgeId(null);
+      setCtxMenu(null);
       onStatusMessage('已插入並列真空管 NAM 染色分支（EL84 實機採樣）');
       return;
     }
@@ -444,10 +530,10 @@ export function UnifiedStudioView({
     setSelectedNodeId(newNode.id);
     setAddMenuOpen(false);
     setInsertOnEdgeId(null);
+    setCtxMenu(null);
     onStatusMessage(`已新增效果節點「${newNode.label}」並自動接線排列`);
   };
 
-  /** Detach all cables connected to a node (and smoothly bridge upstream -> downstream so audio stays uninterrupted). */
   const unplugNode = (nodeId: string) => {
     const target = profile.graph.nodes.find((n) => n.id === nodeId);
     if (!target || target.kind.type === 'input' || target.kind.type === 'output') return;
@@ -469,21 +555,19 @@ export function UnifiedStudioView({
         });
       }
     }
-    // Offset slightly downward so it's clearly detached & ready to re-wire anywhere
     const nextNodes = profile.graph.nodes.map((n) =>
-      n.id === nodeId ? { ...n, y: n.y + 92 } : n,
+      n.id === nodeId ? { ...n, y: n.y + 98 } : n,
     );
     updateGraph(nextNodes, remaining);
-    onStatusMessage(`已解開「${target.label}」的連線（可點任意節點右側輸出埠重新拉線）`);
+    onStatusMessage(`已解開「${target.label}」連線（按 Ctrl+Z 可復原）`);
   };
 
-  /** Delete node and automatically bridge upstream -> downstream. */
   const deleteNode = (nodeId: string) => {
     const target = profile.graph.nodes.find((n) => n.id === nodeId);
     if (!target || target.kind.type === 'input' || target.kind.type === 'output') return;
     const inEdges = profile.graph.edges.filter((e) => e.toNode === nodeId);
     const outEdges = profile.graph.edges.filter((e) => e.fromNode === nodeId);
-    let nextEdges = profile.graph.edges.filter((e) => e.fromNode !== nodeId && e.toNode !== nodeId);
+    const nextEdges = profile.graph.edges.filter((e) => e.fromNode !== nodeId && e.toNode !== nodeId);
     if (inEdges.length === 1 && outEdges.length === 1) {
       nextEdges.push({
         id: `bridge-${Date.now()}`,
@@ -500,10 +584,9 @@ export function UnifiedStudioView({
     );
     updateGraph(nextNodes, nextEdges);
     setSelectedNodeId(nextNodes[1]?.id ?? nextNodes[0]?.id ?? null);
-    onStatusMessage(`已移除「${target.label}」並自動縫合前後連線`);
+    onStatusMessage(`已移除「${target.label}」並自動縫合前後連線（Ctrl+Z 可復原）`);
   };
 
-  /** One-click reorder: swap node with its immediate upstream ('left') or downstream ('right') serial neighbor! */
   const moveNodeOrder = (nodeId: string, dir: 'left' | 'right') => {
     const nodes = profile.graph.nodes;
     const edges = profile.graph.edges;
@@ -535,7 +618,6 @@ export function UnifiedStudioView({
       return;
     }
 
-    // Rewire: (X -> first -> second -> Y) becomes (X -> second -> first -> Y)
     const nextEdges: DspEdge[] = edges.map((e) => {
       if (e.fromNode === firstId && e.toNode === secondId) {
         return { ...e, fromNode: secondId, toNode: firstId };
@@ -551,10 +633,9 @@ export function UnifiedStudioView({
 
     const nextNodes = autoLayoutNodes(nodes, nextEdges);
     updateGraph(nextNodes, nextEdges);
-    onStatusMessage(`已調整順序：「${secondNode.label}」 ↔ 「${firstNode.label}」`);
+    onStatusMessage(`已交換順序：「${secondNode.label}」 ↔ 「${firstNode.label}」`);
   };
 
-  /** Check if adding edge fromId -> toId would form a cycle. */
   const wouldCreateCycle = (fromId: string, toId: string): boolean => {
     if (fromId === toId) return true;
     const visited = new Set<string>();
@@ -620,7 +701,7 @@ export function UnifiedStudioView({
     try {
       const updated = await api.importFilterTxt(picked, layer);
       onUpdateProfile(updated);
-      onStatusMessage(`已匯入濾波設定檔至「${layer === 'calibration' ? '聲學校正 EQ' : '個人調音 EQ'}」`);
+      onStatusMessage(`已匯入濾波檔至「${layer === 'calibration' ? '聲學校正 EQ' : '個人調音 EQ'}」`);
     } catch (err) {
       onStatusMessage(`匯入失敗：${String(err)}`);
     }
@@ -700,8 +781,14 @@ export function UnifiedStudioView({
     }
   };
 
-  const canvasW = Math.max(1080, ...profile.graph.nodes.map((n) => n.x + NODE_W + 64));
-  const canvasH = Math.max(graphExpanded ? 340 : 196, ...profile.graph.nodes.map((n) => n.y + NODE_H + 44));
+  const canvasW = Math.max(
+    1180,
+    ...profile.graph.nodes.map((n) => n.x + getNodeWidth(n.kind) + 72),
+  );
+  const canvasH = Math.max(
+    graphExpanded ? 360 : 225,
+    ...profile.graph.nodes.map((n) => n.y + NODE_H + 54),
+  );
 
   const isEqSelected =
     selectedNode?.kind.type === 'calibrationEq' || selectedNode?.kind.type === 'toneEq';
@@ -710,26 +797,29 @@ export function UnifiedStudioView({
       ? selectedNode.kind.bands
       : [];
 
-  const updateSelectedEqBands = (updater: (bands: PeqBand[]) => PeqBand[]) => {
+  const updateSelectedEqBands = (updater: (bands: PeqBand[]) => PeqBand[], coalesce = false) => {
     if (!selectedNode) return;
-    updateSingleNode(selectedNode.id, (n) => {
-      if (n.kind.type === 'calibrationEq') {
-        return { ...n, kind: { ...n.kind, bands: updater(n.kind.bands) } };
-      }
-      if (n.kind.type === 'toneEq') {
-        return { ...n, kind: { ...n.kind, bands: updater(n.kind.bands) } };
-      }
-      return n;
-    });
+    updateSingleNode(
+      selectedNode.id,
+      (n) => {
+        if (n.kind.type === 'calibrationEq') {
+          return { ...n, kind: { ...n.kind, bands: updater(n.kind.bands) } };
+        }
+        if (n.kind.type === 'toneEq') {
+          return { ...n, kind: { ...n.kind, bands: updater(n.kind.bands) } };
+        }
+        return n;
+      },
+      coalesce,
+    );
   };
 
-  // Compute live preview wire coordinates when user is dragging/clicking from a port
   const previewWire = (() => {
     if (!wiringFrom || !pointerPos) return null;
     const src = profile.graph.nodes.find((n) => n.id === wiringFrom.nodeId);
     if (!src) return null;
     const srcDual = src.kind.type === 'crossoverSplit';
-    const x1 = src.x + NODE_W + PORT_R;
+    const x1 = src.x + getNodeWidth(src.kind) + PORT_R;
     const y1 = src.y + getPortY(wiringFrom.port, srcDual);
     const x2 = pointerPos.x;
     const y2 = pointerPos.y;
@@ -740,15 +830,14 @@ export function UnifiedStudioView({
   return (
     <div className="flex flex-col gap-3 h-full min-h-0">
       {/* ================================================================= */}
-      {/* TOP HALF: Live Visual Signal Routing Graph (Home Studio Overview) */}
+      {/* TOP HALF: Live Visual Signal Routing Graph                        */}
       {/* ================================================================= */}
       <section className="flex flex-col gap-1.5 shrink-0">
-        {/* Compact Graph Header Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-[#eceff4]">訊號路由機架</span>
-            <span className="text-[11px] text-[#737c8a] hidden sm:inline">
-              點選任意節點即可在下方以視覺化介面調校；移至連線中點可插入或斷開連線
+          <div className="flex items-center gap-2.5">
+            <span className="text-sm font-semibold text-[#eceff4]">訊號路由機架</span>
+            <span className="text-xs text-[#737c8a] hidden md:inline">
+              左鍵點節點調參數 · 右鍵開快捷選單 · 實線為串列主通路、琥珀虛線為並列分支
             </span>
           </div>
 
@@ -760,11 +849,33 @@ export function UnifiedStudioView({
                   setWiringFrom(null);
                   setPointerPos(null);
                 }}
-                className="px-2 py-1 rounded bg-[#38bdf8]/20 border border-[#38bdf8]/50 text-[#38bdf8] cursor-pointer"
+                className="px-2.5 py-1 rounded bg-[#38bdf8]/20 border border-[#38bdf8]/50 text-[#38bdf8] cursor-pointer"
               >
                 拉線中…點目標左側圓點完成（Esc 取消）
               </button>
             )}
+
+            {/* Undo / Redo Buttons */}
+            <div className="flex items-center bg-[#171a1f] rounded border border-[rgba(236,239,244,0.1)] p-0.5">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndo}
+                title="復原上一步 (Ctrl+Z)"
+                className="p-1.5 rounded text-[#a0a8b4] hover:text-[#eceff4] hover:bg-[#20242b] disabled:opacity-30 cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedo}
+                title="重做下一步 (Ctrl+Y)"
+                className="p-1.5 rounded text-[#a0a8b4] hover:text-[#eceff4] hover:bg-[#20242b] disabled:opacity-30 cursor-pointer"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
             {/* Add Node Dropdown */}
             <div className="relative">
@@ -774,28 +885,28 @@ export function UnifiedStudioView({
                   setAddMenuOpen((v) => !v);
                   setInsertOnEdgeId(null);
                 }}
-                className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/45 text-[#38bdf8] hover:bg-[#38bdf8]/25 font-medium cursor-pointer"
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/45 text-[#38bdf8] hover:bg-[#38bdf8]/25 font-medium cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>新增效果節點</span>
               </button>
 
               {addMenuOpen && (
-                <div className="absolute right-0 mt-1 w-64 bg-[#171a1f] border border-[rgba(236,239,244,0.16)] rounded-md shadow-2xl z-40 p-1.5 space-y-0.5 max-h-80 overflow-y-auto">
+                <div className="absolute right-0 mt-1.5 w-68 bg-[#171a1f] border border-[rgba(236,239,244,0.16)] rounded-md shadow-2xl z-40 p-1.5 space-y-0.5 max-h-88 overflow-y-auto">
                   {ADD_MENU_ITEMS.map((item) => (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => insertNode(item.id)}
-                      className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] flex items-start gap-2 cursor-pointer"
+                      className="w-full text-left px-2.5 py-2 rounded hover:bg-[#20242b] flex items-start gap-2 cursor-pointer"
                     >
                       <span
-                        className="w-2 h-2 rounded-full mt-1.5 shrink-0"
+                        className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
                         style={{ backgroundColor: item.color }}
                       />
                       <div>
                         <div className="text-xs font-medium text-[#eceff4]">{item.label}</div>
-                        <div className="text-[10px] text-[#737c8a]">{item.desc}</div>
+                        <div className="text-[11px] text-[#737c8a]">{item.desc}</div>
                       </div>
                     </button>
                   ))}
@@ -810,7 +921,7 @@ export function UnifiedStudioView({
                 onStatusMessage('已自動整齊排列節點位置');
               }}
               title="依訊號拓撲自動對齊所有節點"
-              className="flex items-center gap-1 px-2 py-1 rounded bg-[#171a1f] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4] cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#171a1f] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4] cursor-pointer"
             >
               <LayoutGrid className="w-3.5 h-3.5" />
               <span>整理版面</span>
@@ -830,6 +941,11 @@ export function UnifiedStudioView({
         {/* Interactive Graph Canvas */}
         <div
           ref={canvasWrapRef}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if ((e.target as HTMLElement).closest('[data-node-id], [data-edge-id]')) return;
+            setCtxMenu({ kind: 'canvas', x: e.clientX, y: e.clientY });
+          }}
           onPointerMove={(e) => {
             const wrap = canvasWrapRef.current;
             if (!wrap) return;
@@ -842,10 +958,9 @@ export function UnifiedStudioView({
             }
             const drag = dragRef.current;
             if (!drag) return;
-            drag.moved = true;
             const nx = Math.max(12, Math.round(px - drag.dx));
             const ny = Math.max(12, Math.round(py - drag.dy));
-            updateSingleNode(drag.nodeId, (n) => ({ ...n, x: nx, y: ny }));
+            updateSingleNode(drag.nodeId, (n) => ({ ...n, x: nx, y: ny }), true);
           }}
           onPointerUp={() => {
             dragRef.current = null;
@@ -856,8 +971,8 @@ export function UnifiedStudioView({
               setInsertOnEdgeId(null);
             }
           }}
-          className={`relative bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.09)] overflow-auto select-none transition-[height] duration-150 ${
-            graphExpanded ? 'h-[340px]' : 'h-[205px]'
+          className={`relative bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.09)] overflow-auto select-none transition-[height] duration-150 ${
+            graphExpanded ? 'h-[360px]' : 'h-[235px]'
           }`}
           style={{
             backgroundImage: 'radial-gradient(rgba(236,239,244,0.07) 1px, transparent 1px)',
@@ -865,16 +980,17 @@ export function UnifiedStudioView({
           }}
         >
           <div style={{ width: canvasW, height: canvasH }} className="relative">
-            {/* SVG Edges Layer — Strictly Horizontal Centered Arrowheads */}
+            {/* SVG Edges Layer — Strictly Topological Parallel Styling + Centered Horizontal Arrows */}
             <svg width={canvasW} height={canvasH} className="absolute inset-0 pointer-events-none">
               {profile.graph.edges.map((edge) => {
                 const src = profile.graph.nodes.find((n) => n.id === edge.fromNode);
                 const dst = profile.graph.nodes.find((n) => n.id === edge.toNode);
                 if (!src || !dst) return null;
 
+                const srcW = getNodeWidth(src.kind);
                 const srcDual = src.kind.type === 'crossoverSplit';
                 const dstDual = dst.kind.type === 'mixer';
-                const x1 = src.x + NODE_W + PORT_R;
+                const x1 = src.x + srcW + PORT_R;
                 const y1 = src.y + getPortY(edge.fromPort, srcDual);
                 const arrowTipX = dst.x - PORT_R;
                 const y2 = dst.y + getPortY(edge.toPort, dstDual);
@@ -882,31 +998,41 @@ export function UnifiedStudioView({
                 const dx = Math.max(32, Math.abs(curveEndX - x1) * 0.45);
                 const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${curveEndX - dx} ${y2}, ${curveEndX} ${y2}`;
 
-                const isParallel =
-                  edge.toPort === 1 || edge.fromPort === 1 || Math.abs(y2 - y1) > 40;
+                // Strictly topological: NEVER changes to dashed just because user dragged a node far away!
+                const isParallelBranch =
+                  edge.fromPort > 0 ||
+                  edge.toPort > 0 ||
+                  (src.kind.type === 'splitter' && dst.kind.type !== 'mixer');
                 const isHovered = hoveredEdgeId === edge.id || insertOnEdgeId === edge.id;
-                const activeColor = isHovered ? '#eceff4' : isParallel ? '#f59e0b' : '#38bdf8';
-                const opacity = src.enabled && dst.enabled ? (isHovered ? 1 : 0.85) : 0.3;
+                const activeColor = isHovered
+                  ? '#eceff4'
+                  : isParallelBranch
+                    ? '#f59e0b'
+                    : '#38bdf8';
+                const opacity = src.enabled && dst.enabled ? (isHovered ? 1 : 0.88) : 0.28;
 
                 return (
                   <g
                     key={edge.id}
+                    data-edge-id={edge.id}
                     className="pointer-events-auto cursor-pointer"
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setCtxMenu({ kind: 'edge', x: e.clientX, y: e.clientY, edgeId: edge.id });
+                    }}
                   >
-                    {/* Wide invisible hit target */}
-                    <path d={d} fill="none" stroke="transparent" strokeWidth={16} />
-                    {/* Visible Bezier cable */}
+                    <path d={d} fill="none" stroke="transparent" strokeWidth={18} />
                     <path
                       d={d}
                       fill="none"
                       stroke={activeColor}
                       strokeOpacity={opacity}
-                      strokeWidth={isHovered ? 2.6 : 2}
-                      strokeDasharray={isParallel ? '6 3' : undefined}
+                      strokeWidth={isHovered ? 2.8 : 2.1}
+                      strokeDasharray={isParallelBranch ? '6 4' : undefined}
                     />
-                    {/* Strictly horizontal, vertically dead-centered arrowhead pointing straight into port center */}
                     <polygon
                       points={`${arrowTipX},${y2} ${arrowTipX - 8},${y2 - 4} ${arrowTipX - 8},${y2 + 4}`}
                       fill={activeColor}
@@ -916,19 +1042,18 @@ export function UnifiedStudioView({
                 );
               })}
 
-              {/* Live preview wire while linking ports */}
               {previewWire && (
                 <path
                   d={previewWire}
                   fill="none"
                   stroke="#38bdf8"
-                  strokeWidth={2}
+                  strokeWidth={2.2}
                   strokeDasharray="5 4"
                 />
               )}
             </svg>
 
-            {/* Edge Midpoint Floating Controls (+ Insert Here / × Disconnect) */}
+            {/* Edge Midpoint Floating Controls (+ Insert / × Disconnect) */}
             {profile.graph.edges.map((edge) => {
               const src = profile.graph.nodes.find((n) => n.id === edge.fromNode);
               const dst = profile.graph.nodes.find((n) => n.id === edge.toNode);
@@ -936,10 +1061,13 @@ export function UnifiedStudioView({
               const isVisible = hoveredEdgeId === edge.id || insertOnEdgeId === edge.id;
               if (!isVisible) return null;
 
+              const srcW = getNodeWidth(src.kind);
               const srcDual = src.kind.type === 'crossoverSplit';
               const dstDual = dst.kind.type === 'mixer';
-              const midX = (src.x + NODE_W + dst.x) / 2;
-              const midY = (src.y + getPortY(edge.fromPort, srcDual) + dst.y + getPortY(edge.toPort, dstDual)) / 2;
+              const midX = (src.x + srcW + dst.x) / 2;
+              const midY =
+                (src.y + getPortY(edge.fromPort, srcDual) + dst.y + getPortY(edge.toPort, dstDual)) /
+                2;
 
               return (
                 <div
@@ -949,7 +1077,7 @@ export function UnifiedStudioView({
                   onMouseLeave={() => {
                     if (insertOnEdgeId !== edge.id) setHoveredEdgeId(null);
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-0.5 bg-[#171a1f] border border-[rgba(236,239,244,0.25)] rounded-full p-0.5 shadow-lg"
+                  className="absolute -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-1 bg-[#171a1f] border border-[rgba(236,239,244,0.28)] rounded-full p-0.5 shadow-xl"
                 >
                   <button
                     type="button"
@@ -959,9 +1087,9 @@ export function UnifiedStudioView({
                       setInsertOnEdgeId((cur) => (cur === edge.id ? null : edge.id));
                       setAddMenuOpen(false);
                     }}
-                    className="w-5 h-5 rounded-full flex items-center justify-center bg-[#38bdf8]/20 text-[#38bdf8] hover:bg-[#38bdf8] hover:text-[#0d0f12] cursor-pointer"
+                    className="w-6 h-6 rounded-full flex items-center justify-center bg-[#38bdf8]/20 text-[#38bdf8] hover:bg-[#38bdf8] hover:text-[#0d0f12] cursor-pointer"
                   >
-                    <Plus className="w-3 h-3" />
+                    <Plus className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
@@ -974,16 +1102,16 @@ export function UnifiedStudioView({
                       );
                       setHoveredEdgeId(null);
                       setInsertOnEdgeId(null);
-                      onStatusMessage('已斷開連線（點來源節點右側圓點可重新連接）');
+                      onStatusMessage('已斷開連線（Ctrl+Z 可復原）');
                     }}
-                    className="w-5 h-5 rounded-full flex items-center justify-center bg-[#e5484d]/20 text-[#e5484d] hover:bg-[#e5484d] hover:text-[#eceff4] cursor-pointer"
+                    className="w-6 h-6 rounded-full flex items-center justify-center bg-[#e5484d]/20 text-[#e5484d] hover:bg-[#e5484d] hover:text-[#eceff4] cursor-pointer"
                   >
-                    <X className="w-3 h-3" />
+                    <X className="w-3.5 h-3.5" />
                   </button>
 
                   {insertOnEdgeId === edge.id && (
-                    <div className="absolute top-7 left-1/2 -translate-x-1/2 w-52 bg-[#171a1f] border border-[rgba(236,239,244,0.18)] rounded-md shadow-2xl p-1 space-y-0.5 z-50">
-                      <div className="px-2 py-1 text-[10px] text-[#a0a8b4] border-b border-[rgba(236,239,244,0.08)]">
+                    <div className="absolute top-8 left-1/2 -translate-x-1/2 w-56 bg-[#171a1f] border border-[rgba(236,239,244,0.18)] rounded-md shadow-2xl p-1.5 space-y-0.5 z-50">
+                      <div className="px-2 py-1 text-[11px] text-[#a0a8b4] border-b border-[rgba(236,239,244,0.08)]">
                         插入效果到此連線中間
                       </div>
                       {ADD_MENU_ITEMS.map((item) => (
@@ -994,10 +1122,10 @@ export function UnifiedStudioView({
                             ev.stopPropagation();
                             insertNode(item.id, edge.id);
                           }}
-                          className="w-full text-left px-2 py-1 rounded text-[11px] hover:bg-[#20242b] flex items-center gap-1.5 text-[#eceff4] cursor-pointer"
+                          className="w-full text-left px-2 py-1.5 rounded text-xs hover:bg-[#20242b] flex items-center gap-2 text-[#eceff4] cursor-pointer"
                         >
                           <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            className="w-2 h-2 rounded-full shrink-0"
                             style={{ backgroundColor: item.color }}
                           />
                           <span className="truncate">{item.label}</span>
@@ -1009,19 +1137,35 @@ export function UnifiedStudioView({
               );
             })}
 
-            {/* Draggable DSP Nodes */}
+            {/* Distinct-Silhouette Draggable DSP Nodes */}
             {profile.graph.nodes.map((node) => {
               const selected = node.id === selectedNodeId;
               const accent = nodeAccent(node.kind);
+              const w = getNodeWidth(node.kind);
               const isBoundary = node.kind.type === 'input' || node.kind.type === 'output';
+              const isJunction = node.kind.type === 'splitter' || node.kind.type === 'mixer';
+              const isEq =
+                node.kind.type === 'calibrationEq' ||
+                node.kind.type === 'toneEq' ||
+                node.kind.type === 'linkwitzTransform';
+              const isDynamics =
+                node.kind.type === 'compressor' || node.kind.type === 'truePeakLimiter';
+              const isTube = node.kind.type === 'namModel';
               const hasDualOut = node.kind.type === 'crossoverSplit';
               const hasDualIn = node.kind.type === 'mixer';
 
               return (
                 <div
                   key={node.id}
+                  data-node-id={node.id}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedNodeId(node.id);
+                    setCtxMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: node.id });
+                  }}
                   onPointerDown={(e) => {
-                    if ((e.target as HTMLElement).closest('button')) return;
+                    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
                     setSelectedNodeId(node.id);
                     const wrap = canvasWrapRef.current;
                     if (!wrap) return;
@@ -1030,55 +1174,127 @@ export function UnifiedStudioView({
                       nodeId: node.id,
                       dx: e.clientX - rect.left + wrap.scrollLeft - node.x,
                       dy: e.clientY - rect.top + wrap.scrollTop - node.y,
-                      moved: false,
                     };
                   }}
                   style={{
                     left: node.x,
                     top: node.y,
-                    width: NODE_W,
+                    width: w,
                     height: NODE_H,
-                    borderColor: selected ? accent : 'rgba(236,239,244,0.14)',
-                    boxShadow: selected ? `0 0 0 1px ${accent}55` : undefined,
                   }}
-                  className={`absolute rounded bg-[#171a1f] border cursor-grab active:cursor-grabbing flex flex-col justify-between px-2.5 py-2 ${
-                    !node.enabled ? 'opacity-45' : ''
+                  className={`absolute select-none cursor-grab active:cursor-grabbing ${
+                    !node.enabled ? 'opacity-50' : ''
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span
-                      style={{ color: accent }}
-                      className="text-[9px] font-mono-num font-semibold tracking-wider"
+                  {/* Distinct Shape Shell per Node Category */}
+                  {isBoundary ? (
+                    /* Capsule Pill Silhouette for Input / Output Terminals */
+                    <div
+                      style={{
+                        borderColor: selected ? accent : 'rgba(236,239,244,0.2)',
+                        boxShadow: selected ? `0 0 0 1px ${accent}66` : undefined,
+                      }}
+                      className="w-full h-full rounded-full bg-[#171a1f] border-2 px-4 flex flex-col items-center justify-center text-center gap-0.5"
                     >
-                      {nodeTag(node.kind)}
-                    </span>
-                    {!isBoundary && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateSingleNode(node.id, (n) => ({ ...n, enabled: !n.enabled }))
-                        }
-                        title={node.enabled ? '點擊停用 (Bypass)' : '點擊啟用'}
-                        className={`p-0.5 rounded cursor-pointer ${
-                          node.enabled ? 'text-[#34c77b]' : 'text-[#737c8a]'
-                        }`}
+                      <div className="flex items-center gap-1.5 text-[#94a3b8]">
+                        {nodeIcon(node.kind, 'w-4 h-4')}
+                        <span className="text-[10px] font-mono-num font-semibold tracking-wider">
+                          {nodeTag(node.kind)}
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-[#eceff4] truncate max-w-full">
+                        {node.label}
+                      </div>
+                      <div className="text-[10px] font-mono-num text-[#737c8a] truncate max-w-[120px]">
+                        {node.kind.type === 'input'
+                          ? routingStatus.inputDeviceName
+                          : routingStatus.outputDeviceName}
+                      </div>
+                    </div>
+                  ) : isJunction ? (
+                    /* Chamfered Octagonal Junction Badge for Splitter / Mixer */
+                    <div
+                      style={{
+                        clipPath:
+                          'polygon(14px 0, calc(100% - 14px) 0, 100% 14px, 100% calc(100% - 14px), calc(100% - 14px) 100%, 14px 100%, 0 calc(100% - 14px), 0 14px)',
+                        backgroundColor: selected ? '#f59e0b' : 'rgba(245,158,11,0.45)',
+                      }}
+                      className="w-full h-full p-[1.5px]"
+                    >
+                      <div
+                        style={{
+                          clipPath:
+                            'polygon(13px 0, calc(100% - 13px) 0, 100% 13px, 100% calc(100% - 13px), calc(100% - 13px) 100%, 13px 100%, 0 calc(100% - 13px), 0 13px)',
+                        }}
+                        className="w-full h-full bg-[#1a1d24] flex flex-col items-center justify-center gap-1 px-2 text-center"
                       >
-                        <Power className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
+                        <div className="w-7 h-7 rounded-full bg-[#f59e0b]/15 border border-[#f59e0b]/45 flex items-center justify-center text-[#f59e0b]">
+                          {nodeIcon(node.kind, 'w-4 h-4')}
+                        </div>
+                        <div className="text-xs font-semibold text-[#eceff4] leading-none">
+                          {node.label}
+                        </div>
+                        {node.kind.type === 'mixer' && (
+                          <div className="text-[10px] font-mono-num text-[#f59e0b]">
+                            Wet {Math.round((node.kind.wetDry ?? 0.5) * 100)}%
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    /* Category-Coded Processing Modules (Left Strip for EQ, Top Bar for Dynamics/Tube) */
+                    <div
+                      style={{
+                        borderColor: selected ? accent : 'rgba(236,239,244,0.16)',
+                        boxShadow: selected ? `0 0 0 1px ${accent}55` : undefined,
+                      }}
+                      className={`w-full h-full bg-[#171a1f] border overflow-hidden flex flex-col justify-between px-3 py-2 ${
+                        isDynamics ? 'rounded-xl' : isTube ? 'rounded-lg' : 'rounded-md'
+                      }`}
+                    >
+                      {/* Distinct visual accent strip */}
+                      {isEq && (
+                        <div
+                          style={{ backgroundColor: accent }}
+                          className="absolute left-0 top-1.5 bottom-1.5 w-1 rounded-r"
+                        />
+                      )}
+                      {(isDynamics || isTube) && (
+                        <div
+                          style={{ backgroundColor: accent }}
+                          className="absolute top-0 left-3 right-3 h-[3px] rounded-b"
+                        />
+                      )}
 
-                  <div className="text-[11px] font-medium text-[#eceff4] truncate leading-snug">
-                    {node.label}
-                  </div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span
+                          style={{ color: accent }}
+                          className="flex items-center gap-1.5 text-[10px] font-mono-num font-semibold tracking-wider"
+                        >
+                          {nodeIcon(node.kind, 'w-3.5 h-3.5')}
+                          <span>{nodeTag(node.kind)}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSingleNode(node.id, (n) => ({ ...n, enabled: !n.enabled }))
+                          }
+                          title={node.enabled ? '點擊停用 (Bypass)' : '點擊啟用'}
+                          className={`p-0.5 rounded cursor-pointer ${
+                            node.enabled ? 'text-[#34c77b]' : 'text-[#737c8a]'
+                          }`}
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
 
-                  <div className="text-[9px] font-mono-num text-[#737c8a] truncate">
-                    {node.kind.type === 'input'
-                      ? routingStatus.inputDeviceName
-                      : node.kind.type === 'output'
-                        ? routingStatus.outputDeviceName
-                        : node.kind.type === 'calibrationEq' || node.kind.type === 'toneEq'
-                          ? `${node.kind.bands.filter((b) => b.enabled).length} 段作用中`
+                      <div className="text-xs font-semibold text-[#eceff4] truncate leading-snug">
+                        {node.label}
+                      </div>
+
+                      <div className="text-[11px] font-mono-num text-[#737c8a] truncate">
+                        {node.kind.type === 'calibrationEq' || node.kind.type === 'toneEq'
+                          ? `${node.kind.bands.filter((b) => b.enabled).length} 段啟用`
                           : node.kind.type === 'linkwitzTransform'
                             ? `${node.kind.f0Hz.toFixed(0)} → ${node.kind.fpHz.toFixed(0)} Hz`
                             : node.kind.type === 'compressor'
@@ -1086,15 +1302,17 @@ export function UnifiedStudioView({
                               : node.kind.type === 'truePeakLimiter'
                                 ? `上限 ${node.kind.ceilingDbtp.toFixed(1)} dBTP`
                                 : node.kind.type === 'namModel'
-                                  ? node.kind.modelName
-                                  : node.kind.type === 'mixer'
-                                    ? `Wet ${Math.round((node.kind.wetDry ?? 0.5) * 100)}%`
-                                    : node.kind.type === 'preamp'
-                                      ? node.kind.autoHeadroom
-                                        ? `Auto ${(analysis?.autoHeadroomDb ?? 0).toFixed(1)} dB`
-                                        : `${node.kind.gainDb >= 0 ? '+' : ''}${node.kind.gainDb.toFixed(1)} dB`
-                                      : '點此調整參數'}
-                  </div>
+                                  ? node.enabled
+                                    ? node.kind.modelName
+                                    : '待機中（點電源開啟）'
+                                  : node.kind.type === 'preamp'
+                                    ? node.kind.autoHeadroom
+                                      ? `Auto ${(analysis?.autoHeadroomDb ?? 0).toFixed(1)} dB`
+                                      : `${node.kind.gainDb >= 0 ? '+' : ''}${node.kind.gainDb.toFixed(1)} dB`
+                                    : '點擊設定參數'}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Left Input Port(s) — positioned strictly at getPortY() */}
                   {node.kind.type !== 'input' && (
@@ -1104,7 +1322,7 @@ export function UnifiedStudioView({
                         title="輸入埠（拉線目標）"
                         onClick={() => handlePortClick(node.id, false, 0)}
                         style={{ top: getPortY(0, hasDualIn), left: -PORT_R }}
-                        className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 ${
+                        className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 z-10 ${
                           wiringFrom
                             ? 'bg-[#38bdf8] border-[#eceff4]'
                             : 'bg-[#0d0f12] border-[#38bdf8]'
@@ -1116,7 +1334,7 @@ export function UnifiedStudioView({
                           title="並列輸入埠 (Wet / Return)"
                           onClick={() => handlePortClick(node.id, false, 1)}
                           style={{ top: getPortY(1, true), left: -PORT_R }}
-                          className="absolute -translate-y-1/2 w-3 h-3 rounded-full bg-[#0d0f12] border-2 border-[#f59e0b] cursor-pointer hover:scale-125"
+                          className="absolute -translate-y-1/2 w-3 h-3 rounded-full bg-[#0d0f12] border-2 border-[#f59e0b] cursor-pointer hover:scale-125 z-10"
                         />
                       )}
                     </>
@@ -1130,7 +1348,7 @@ export function UnifiedStudioView({
                         title="輸出埠（點擊開始拉線）"
                         onClick={() => handlePortClick(node.id, true, 0)}
                         style={{ top: getPortY(0, hasDualOut), right: -PORT_R }}
-                        className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 ${
+                        className={`absolute -translate-y-1/2 w-3 h-3 rounded-full border-2 cursor-pointer transition-transform hover:scale-125 z-10 ${
                           wiringFrom?.nodeId === node.id && wiringFrom.port === 0
                             ? 'bg-[#eceff4] border-[#38bdf8] scale-125'
                             : 'bg-[#0d0f12] border-[#38bdf8]'
@@ -1142,7 +1360,7 @@ export function UnifiedStudioView({
                           title="超低音低通輸出埠"
                           onClick={() => handlePortClick(node.id, true, 1)}
                           style={{ top: getPortY(1, true), right: -PORT_R }}
-                          className="absolute -translate-y-1/2 w-3 h-3 rounded-full bg-[#0d0f12] border-2 border-[#f59e0b] cursor-pointer hover:scale-125"
+                          className="absolute -translate-y-1/2 w-3 h-3 rounded-full bg-[#0d0f12] border-2 border-[#f59e0b] cursor-pointer hover:scale-125 z-10"
                         />
                       )}
                     </>
@@ -1155,20 +1373,20 @@ export function UnifiedStudioView({
       </section>
 
       {/* ================================================================= */}
-      {/* BOTTOM HALF: Visual Editor / Interactive EQ Canvas for Selected Node */}
+      {/* BOTTOM HALF: Enlarged Visual Studio Editor for Selected Node      */}
       {/* ================================================================= */}
       {selectedNode && (
-        <section className="dsp-panel rounded p-3 flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto">
-          {/* Selected Node Action Header (Order swap, Unplug, Bypass, Delete) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[rgba(236,239,244,0.08)] shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
+        <section className="dsp-panel rounded-md p-4 flex-1 min-h-0 flex flex-col gap-3.5 overflow-y-auto">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[rgba(236,239,244,0.08)] shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               <span
                 style={{ color: nodeAccent(selectedNode.kind) }}
-                className="text-[10px] font-mono-num font-semibold px-1.5 py-0.5 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)]"
+                className="flex items-center gap-1.5 text-xs font-mono-num font-semibold px-2 py-0.5 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)]"
               >
-                {nodeTag(selectedNode.kind)}
+                {nodeIcon(selectedNode.kind, 'w-3.5 h-3.5')}
+                <span>{nodeTag(selectedNode.kind)}</span>
               </span>
-              <h2 className="text-sm font-semibold text-[#eceff4] truncate">
+              <h2 className="text-base font-semibold text-[#eceff4] truncate">
                 {selectedNode.label}
               </h2>
               {selectedNode.kind.type !== 'input' && selectedNode.kind.type !== 'output' && (
@@ -1177,13 +1395,13 @@ export function UnifiedStudioView({
                   onClick={() =>
                     updateSingleNode(selectedNode.id, (n) => ({ ...n, enabled: !n.enabled }))
                   }
-                  className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                  className={`px-2.5 py-0.5 rounded text-xs font-medium border cursor-pointer ${
                     selectedNode.enabled
                       ? 'bg-[#34c77b]/15 border-[#34c77b]/40 text-[#34c77b]'
-                      : 'bg-[#121418] border-[rgba(236,239,244,0.12)] text-[#737c8a]'
+                      : 'bg-[#121418] border-[rgba(236,239,244,0.14)] text-[#a0a8b4]'
                   }`}
                 >
-                  {selectedNode.enabled ? '運作中' : '已停用'}
+                  {selectedNode.enabled ? '運作中' : '已停用（點此開啟）'}
                 </button>
               )}
             </div>
@@ -1194,46 +1412,44 @@ export function UnifiedStudioView({
                   type="button"
                   onClick={() => moveNodeOrder(selectedNode.id, 'left')}
                   title="與前一個節點交換串列順序"
-                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
                 >
-                  <ArrowLeft className="w-3 h-3" />
+                  <ArrowLeft className="w-3.5 h-3.5" />
                   <span>前移</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => moveNodeOrder(selectedNode.id, 'right')}
                   title="與後一個節點交換串列順序"
-                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
                 >
                   <span>後移</span>
-                  <ArrowRight className="w-3 h-3" />
+                  <ArrowRight className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => unplugNode(selectedNode.id)}
                   title="解開此節點的所有連線（自動維持主通路不斷音）"
-                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#171a1f] hover:bg-[#20242b] border border-[rgba(236,239,244,0.12)] text-[#a0a8b4] hover:text-[#eceff4] cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#171a1f] hover:bg-[#20242b] border border-[rgba(236,239,244,0.12)] text-[#a0a8b4] hover:text-[#eceff4] cursor-pointer"
                 >
-                  <Unlink className="w-3 h-3" />
+                  <Unlink className="w-3.5 h-3.5" />
                   <span>解開連線</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => deleteNode(selectedNode.id)}
                   title="刪除此節點並自動縫合前後連線"
-                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#e5484d]/15 hover:bg-[#e5484d]/25 border border-[#e5484d]/40 text-[#e5484d] cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#e5484d]/15 hover:bg-[#e5484d]/25 border border-[#e5484d]/40 text-[#e5484d] cursor-pointer"
                 >
-                  <Trash2 className="w-3 h-3" />
+                  <Trash2 className="w-3.5 h-3.5" />
                   <span>刪除</span>
                 </button>
               </div>
             )}
           </div>
 
-          {/* Contextual Body by Node Type */}
           {isEqSelected ? (
-            <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-              {/* EQ Chart Toolbar */}
+            <div className="flex-1 min-h-0 flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
                 <div className="flex items-center gap-1.5">
                   {(
@@ -1247,7 +1463,7 @@ export function UnifiedStudioView({
                       key={m.id}
                       type="button"
                       onClick={() => setChartMode(m.id)}
-                      className={`px-2.5 py-1 rounded border cursor-pointer ${
+                      className={`px-3 py-1.5 rounded border cursor-pointer ${
                         chartMode === m.id
                           ? 'bg-[#20242b] border-[#38bdf8]/40 text-[#38bdf8] font-medium'
                           : 'bg-[#121418] border-[rgba(236,239,244,0.08)] text-[#a0a8b4]'
@@ -1258,7 +1474,7 @@ export function UnifiedStudioView({
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() =>
@@ -1266,17 +1482,17 @@ export function UnifiedStudioView({
                         selectedNode.kind.type === 'calibrationEq' ? 'calibration' : 'tone',
                       )
                     }
-                    className="flex items-center gap-1 px-2 py-1 rounded bg-[#121418] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#121418] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
                   >
-                    <Upload className="w-3 h-3" />
+                    <Upload className="w-3.5 h-3.5" />
                     <span>匯入濾波檔</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleExportFilter()}
-                    className="flex items-center gap-1 px-2 py-1 rounded bg-[#121418] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#121418] hover:bg-[#20242b] border border-[rgba(236,239,244,0.1)] text-[#eceff4] cursor-pointer"
                   >
-                    <Download className="w-3 h-3" />
+                    <Download className="w-3.5 h-3.5" />
                     <span>匯出濾波檔</span>
                   </button>
                   <button
@@ -1296,7 +1512,7 @@ export function UnifiedStudioView({
                         },
                       ])
                     }
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/40 text-[#38bdf8] hover:bg-[#38bdf8]/25 cursor-pointer font-medium"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/40 text-[#38bdf8] hover:bg-[#38bdf8]/25 cursor-pointer font-medium"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>新增頻段</span>
@@ -1304,8 +1520,7 @@ export function UnifiedStudioView({
                 </div>
               </div>
 
-              {/* Interactive Draggable HiDPI EQ Canvas */}
-              <div className="h-[235px] shrink-0">
+              <div className="h-[260px] shrink-0">
                 <AcousticChartCanvas
                   analysis={analysis}
                   telemetry={telemetry}
@@ -1314,18 +1529,18 @@ export function UnifiedStudioView({
                   chartMode={chartMode}
                   onSelectBand={setSelectedBandId}
                   onDragBand={(id, freqHz, gainDb) =>
-                    updateSelectedEqBands((bands) =>
-                      bands.map((b) => (b.id === id ? { ...b, freqHz, gainDb } : b)),
+                    updateSelectedEqBands(
+                      (bands) => bands.map((b) => (b.id === id ? { ...b, freqHz, gainDb } : b)),
+                      true,
                     )
                   }
                 />
               </div>
 
-              {/* Soft Unlockable Physical Warning Strip (only if active) */}
               {analysis && analysis.warnings.length > 0 && (
-                <div className="bg-[#121418] border border-[#eab308]/35 rounded px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+                <div className="bg-[#121418] border border-[#eab308]/35 rounded px-3 py-2 flex items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
-                    <AlertTriangle className="w-3.5 h-3.5 text-[#eab308] shrink-0" />
+                    <AlertTriangle className="w-4 h-4 text-[#eab308] shrink-0" />
                     <span className="text-[#fde68a] truncate">{analysis.warnings[0].message}</span>
                   </div>
                   <button
@@ -1339,7 +1554,7 @@ export function UnifiedStudioView({
                         },
                       })
                     }
-                    className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] shrink-0 cursor-pointer ${
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded border text-xs shrink-0 cursor-pointer ${
                       profile.guardrails.expertUnlocked
                         ? 'bg-[#f59e0b]/20 border-[#f59e0b]/50 text-[#f59e0b]'
                         : 'bg-[#20242b] border-[rgba(236,239,244,0.14)] text-[#eceff4]'
@@ -1347,12 +1562,12 @@ export function UnifiedStudioView({
                   >
                     {profile.guardrails.expertUnlocked ? (
                       <>
-                        <Unlock className="w-3 h-3" />
+                        <Unlock className="w-3.5 h-3.5" />
                         <span>已解鎖上限</span>
                       </>
                     ) : (
                       <>
-                        <Lock className="w-3 h-3" />
+                        <Lock className="w-3.5 h-3.5" />
                         <span>解除物理保護上限</span>
                       </>
                     )}
@@ -1360,18 +1575,17 @@ export function UnifiedStudioView({
                 </div>
               )}
 
-              {/* Compact PEQ Band Strip */}
-              <div className="space-y-1 text-xs">
+              <div className="space-y-1.5 text-xs">
                 {selectedEqBands.length === 0 ? (
-                  <div className="py-4 text-center text-[#737c8a] bg-[#121418] rounded border border-[rgba(236,239,244,0.06)]">
-                    目前沒有 EQ 頻段，請按右上角「新增頻段」或「匯入濾波檔」。
+                  <div className="py-5 text-center text-[#737c8a] bg-[#121418] rounded border border-[rgba(236,239,244,0.06)]">
+                    目前沒有 EQ 頻段。可前往「聲學量測校正」自動計算，或按上方「新增頻段／匯入濾波檔」。
                   </div>
                 ) : (
                   selectedEqBands.map((b) => (
                     <div
                       key={b.id}
                       onClick={() => setSelectedBandId(b.id)}
-                      className={`grid grid-cols-[26px_94px_88px_82px_70px_102px_26px] items-center gap-1.5 px-2 py-1 rounded border ${
+                      className={`grid grid-cols-[28px_104px_96px_90px_76px_112px_30px] items-center gap-2 px-2.5 py-1.5 rounded border ${
                         selectedBandId === b.id
                           ? 'bg-[#20242b] border-[#38bdf8]/40'
                           : 'bg-[#121418] border-[rgba(236,239,244,0.06)]'
@@ -1400,7 +1614,7 @@ export function UnifiedStudioView({
                             ),
                           )
                         }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1 py-0.5 text-[11px]"
+                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs"
                       >
                         <option value="peaking">PK 鐘形</option>
                         <option value="lowShelf">LS 低架</option>
@@ -1421,7 +1635,7 @@ export function UnifiedStudioView({
                             ),
                           )
                         }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-0.5 font-mono-num text-[11px]"
+                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
                       />
                       <input
                         type="number"
@@ -1435,7 +1649,7 @@ export function UnifiedStudioView({
                             ),
                           )
                         }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-0.5 font-mono-num text-[11px]"
+                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
                       />
                       <input
                         type="number"
@@ -1449,7 +1663,7 @@ export function UnifiedStudioView({
                             ),
                           )
                         }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-0.5 font-mono-num text-[11px]"
+                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
                       />
                       <select
                         value={b.topology}
@@ -1462,7 +1676,7 @@ export function UnifiedStudioView({
                             ),
                           )
                         }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1 py-0.5 text-[10px] text-[#a0a8b4]"
+                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs text-[#a0a8b4]"
                       >
                         <option value="analogMatched">Matched-Z</option>
                         <option value="standardRbj">RBJ</option>
@@ -1473,9 +1687,9 @@ export function UnifiedStudioView({
                           updateSelectedEqBands((bands) => bands.filter((x) => x.id !== b.id))
                         }
                         title="刪除此頻段"
-                        className="p-0.5 text-[#737c8a] hover:text-[#e5484d] cursor-pointer"
+                        className="p-1 text-[#737c8a] hover:text-[#e5484d] cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   ))
@@ -1486,58 +1700,78 @@ export function UnifiedStudioView({
             <CompressorVisualEditor
               kind={selectedNode.kind}
               telemetry={telemetry}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'truePeakLimiter' ? (
             <LimiterVisualEditor
               kind={selectedNode.kind}
               telemetry={telemetry}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'linkwitzTransform' ? (
             <LinkwitzTransformVisualEditor
               kind={selectedNode.kind}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'namModel' ? (
             <NamTubeVisualEditor
               kind={selectedNode.kind}
+              nodeEnabled={selectedNode.enabled}
+              telemetry={telemetry}
               bundledModels={bundledNams}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
               onBrowseLocalNam={() => void handleBrowseNam(selectedNode.id)}
             />
           ) : selectedNode.kind.type === 'crossoverSplit' ? (
             <CrossoverVisualEditor
               kind={selectedNode.kind}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'delayAlign' ? (
             <DelayAlignVisualEditor
               kind={selectedNode.kind}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'firConvolver' ? (
             <FirConvolverVisualEditor
               kind={selectedNode.kind}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))
+              }
               onLoadWav={() => void handleLoadFir(selectedNode.id)}
             />
           ) : selectedNode.kind.type === 'preamp' ? (
             <PreampVisualEditor
               kind={selectedNode.kind}
               autoHeadroomDb={analysis?.autoHeadroomDb ?? 0}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'mixer' ? (
             <MixerVisualEditor
               kind={selectedNode.kind}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }), true)
+              }
             />
           ) : selectedNode.kind.type === 'splitter' ? (
-            <div className="flex items-center gap-3 text-xs text-[#a0a8b4]">
-              <Split className="w-4 h-4 text-[#38bdf8]" />
+            <div className="flex items-center gap-3 text-sm text-[#a0a8b4] py-3">
+              <Split className="w-5 h-5 text-[#f59e0b]" />
               <span>
-                並列分流節點：將輸入訊號同時複製給多條路徑（例如主路徑保持乾淨高解析，旁路送入真空管 NAM 後於混音器混合）。
+                並列分流節點：將輸入訊號同時複製給乾淨主路徑與並列染色路徑（例如只混入 28% 真空管 NAM 諧波，保留高解析細節）。
               </span>
             </div>
           ) : selectedNode.kind.type === 'externalPlugin' ? (
@@ -1546,14 +1780,15 @@ export function UnifiedStudioView({
               scanReport={scanReport}
               scanning={scanningPlugins}
               onScan={() => void handleScanPlugins()}
-              onChange={(next) => updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))}
+              onChange={(next) =>
+                updateSingleNode(selectedNode.id, (n) => ({ ...n, kind: next }))
+              }
             />
           ) : (
-            /* Input or Output overview: shows total system transfer curve + quick jump to Device/Test */
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#121418] rounded p-3 border border-[rgba(236,239,244,0.08)] text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#121418] rounded p-3.5 border border-[rgba(236,239,244,0.08)] text-sm">
                 <div className="space-y-0.5">
-                  <div className="text-[#a0a8b4]">目前即時硬體訊號路徑</div>
+                  <div className="text-xs text-[#a0a8b4]">目前即時硬體訊號路徑</div>
                   <div className="font-mono-num text-[#eceff4]">
                     {routingStatus.inputDeviceName} → {profile.name} → {routingStatus.outputDeviceName}
                   </div>
@@ -1561,13 +1796,13 @@ export function UnifiedStudioView({
                 <button
                   type="button"
                   onClick={onOpenDeviceTestTab}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[#38bdf8]/40 text-[#38bdf8] cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#20242b] hover:bg-[#2a303a] border border-[#38bdf8]/40 text-[#38bdf8] text-xs cursor-pointer"
                 >
-                  <Settings className="w-3.5 h-3.5" />
+                  <Settings className="w-4 h-4" />
                   <span>前往裝置與訊號測試</span>
                 </button>
               </div>
-              <div className="h-[210px]">
+              <div className="h-[235px]">
                 <AcousticChartCanvas
                   analysis={analysis}
                   telemetry={telemetry}
@@ -1581,6 +1816,170 @@ export function UnifiedStudioView({
             </div>
           )}
         </section>
+      )}
+
+      {/* Custom Native Dark Context Menu (Replaces WebView2 browser menu completely!) */}
+      {ctxMenu && (
+        <div
+          style={{ left: Math.min(ctxMenu.x, window.innerWidth - 210), top: Math.min(ctxMenu.y, window.innerHeight - 230) }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 bg-[#171a1f] border border-[rgba(236,239,244,0.2)] rounded-md shadow-2xl p-1 text-xs space-y-0.5"
+        >
+          {ctxMenu.kind === 'node' &&
+            (() => {
+              const target = profile.graph.nodes.find((n) => n.id === ctxMenu.nodeId);
+              if (!target) return null;
+              const isBoundary = target.kind.type === 'input' || target.kind.type === 'output';
+              return (
+                <>
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[#a0a8b4] border-b border-[rgba(236,239,244,0.08)] truncate">
+                    {target.label}
+                  </div>
+                  {!isBoundary ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateSingleNode(target.id, (n) => ({ ...n, enabled: !n.enabled }));
+                          setCtxMenu(null);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] flex items-center gap-2 cursor-pointer"
+                      >
+                        <Power className="w-3.5 h-3.5 text-[#34c77b]" />
+                        <span>{target.enabled ? '停用 (Bypass)' : '啟用此節點'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          moveNodeOrder(target.id, 'left');
+                          setCtxMenu(null);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] flex items-center gap-2 cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>前移順序</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          moveNodeOrder(target.id, 'right');
+                          setCtxMenu(null);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] flex items-center gap-2 cursor-pointer"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        <span>後移順序</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unplugNode(target.id);
+                          setCtxMenu(null);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] flex items-center gap-2 cursor-pointer"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        <span>解開連線</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          deleteNode(target.id);
+                          setCtxMenu(null);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#e5484d]/20 text-[#e5484d] flex items-center gap-2 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>刪除節點</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        onOpenDeviceTestTab();
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#38bdf8] flex items-center gap-2 cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>設定輸入／輸出裝置…</span>
+                    </button>
+                  )}
+                </>
+              );
+            })()}
+
+          {ctxMenu.kind === 'edge' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setInsertOnEdgeId(ctxMenu.edgeId);
+                  setCtxMenu(null);
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#38bdf8] flex items-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>在此連線插入效果…</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updateGraph(
+                    profile.graph.nodes,
+                    profile.graph.edges.filter((e) => e.id !== ctxMenu.edgeId),
+                  );
+                  setCtxMenu(null);
+                  onStatusMessage('已斷開連線（Ctrl+Z 可復原）');
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#e5484d]/20 text-[#e5484d] flex items-center gap-2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>斷開此連線</span>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === 'canvas' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddMenuOpen(true);
+                  setCtxMenu(null);
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#38bdf8] flex items-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>新增效果節點…</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updateGraph(autoLayoutNodes(profile.graph.nodes, profile.graph.edges), profile.graph.edges);
+                  setCtxMenu(null);
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] flex items-center gap-2 cursor-pointer"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>自動整理版面</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={() => {
+                  onUndo();
+                  setCtxMenu(null);
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#20242b] text-[#eceff4] disabled:opacity-35 flex items-center gap-2 cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>復原上一步 (Ctrl+Z)</span>
+              </button>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

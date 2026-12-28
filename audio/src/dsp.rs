@@ -807,6 +807,7 @@ impl CompiledDspGraph {
                         model_path,
                         input_drive_db,
                         output_trim_db,
+                        auto_loudness_match,
                         wet_dry,
                         oversampling,
                         ..
@@ -818,6 +819,7 @@ impl CompiledDspGraph {
                                 *output_trim_db,
                                 *wet_dry,
                                 *oversampling,
+                                *auto_loudness_match,
                             ) {
                                 Ok(nam_proc) => RuntimeProcessor::NamNeural(Box::new(nam_proc)),
                                 Err(_) => RuntimeProcessor::TriodeFallback(
@@ -923,6 +925,28 @@ impl CompiledDspGraph {
             .iter()
             .map(|n| (n.id.clone(), n.last_peak_db, n.enabled))
             .collect()
+    }
+
+    /// Honest live runtime summary of the active `.nam` stage for UI verification.
+    pub fn nam_runtime_summary(&self) -> String {
+        for n in &self.nodes {
+            match &n.processor {
+                RuntimeProcessor::NamNeural(nam) => {
+                    return format!(
+                        "實機神經網路推論中 · {} ({}, {} params, 自動響度補償 {:+.1} dB)",
+                        nam.info.file_name,
+                        nam.info.architecture,
+                        nam.info.parameter_count,
+                        nam.info.auto_match_gain_db
+                    );
+                }
+                RuntimeProcessor::TriodeFallback(_) => {
+                    return "內建三極管備援模式（未載入 .nam 或載入失敗）".to_string();
+                }
+                _ => {}
+            }
+        }
+        "NAM 未啟用（目前為 Bypass 或無 NAM 節點）".to_string()
     }
 
     /// Process a stereo `f64` block in topological DAG order.
@@ -1100,11 +1124,12 @@ impl CompiledDspGraph {
                     }
                 }
                 RuntimeProcessor::NamNeural(nam) => {
-                    for i in 0..n {
-                        let (l, r) = nam.process(node.in0_l[i], node.in0_r[i]);
-                        node.out0_l[i] = l;
-                        node.out0_r[i] = r;
-                    }
+                    nam.process_block(
+                        &node.in0_l[..n],
+                        &node.in0_r[..n],
+                        &mut node.out0_l[..n],
+                        &mut node.out0_r[..n],
+                    );
                 }
                 RuntimeProcessor::ClapExternal(plugin) => {
                     plugin.process_block(

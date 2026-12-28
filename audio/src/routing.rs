@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use pcdsp_core::model::{Profile, SwitchVolumeGuardConfig};
 use pcdsp_core::safety::SwitchGuardDecision;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -38,6 +38,35 @@ pub struct RoutingConfig {
     pub switch_guard: SwitchVolumeGuardConfig,
 }
 
+/// Elevate the real-time audio callback thread to OS Time-Critical priority so background
+/// 100% CPU workloads cannot preempt our DSP audio stream.
+#[cfg(target_os = "windows")]
+fn boost_audio_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    // THREAD_PRIORITY_TIME_CRITICAL = 15
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), 15);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn boost_audio_thread_priority() {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // QOS_CLASS_USER_INTERACTIVE = 0x21
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(0x21, 0);
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn boost_audio_thread_priority() {}
+
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
@@ -46,7 +75,8 @@ impl Default for RoutingConfig {
             output_device_name: None,
             output_channel_start: 0,
             preferred_sample_rate_hz: 48_000,
-            buffer_frames: 256,
+            // 512 frames (~10.7 ms @ 48 kHz) gives 2x CPU stability under heavy multitasking!
+            buffer_frames: 512,
             asrc_enabled: true,
             switch_guard: SwitchVolumeGuardConfig::default(),
         }
@@ -81,8 +111,8 @@ impl Default for RoutingStatus {
             input_channel_label: "In 1-2".to_string(),
             output_channel_label: "Out 1-2".to_string(),
             sample_rate_hz: 48_000,
-            buffer_frames: 256,
-            estimated_latency_ms: 5.3,
+            buffer_frames: 512,
+            estimated_latency_ms: 10.7,
             asrc_active: false,
             hardware_locked_disconnected: false,
             last_error: None,
@@ -103,7 +133,10 @@ struct TelemetryFrame {
     auto_headroom_db: f32,
     guard_atten_db: f32,
     asrc_drift_ppm: f32,
+    dsp_cpu_load_pct: f32,
     xruns: u64,
+    callback_overruns: u64,
+    buffer_underruns: u64,
 }
 
 enum EngineCommand {
@@ -142,6 +175,9 @@ pub struct LiveRoutingEngine {
     last_guard_decision: Option<SwitchGuardDecision>,
     hardware_disconnected: Arc<AtomicBool>,
     callback_xruns: Arc<AtomicU64>,
+    callback_overruns: Arc<AtomicU64>,
+    buffer_underruns: Arc<AtomicU64>,
+    nam_runtime_status: Arc<Mutex<String>>,
 }
 
 impl LiveRoutingEngine {
@@ -159,7 +195,16 @@ impl LiveRoutingEngine {
             last_guard_decision: None,
             hardware_disconnected: Arc::new(AtomicBool::new(false)),
             callback_xruns: Arc::new(AtomicU64::new(0)),
+            callback_overruns: Arc::new(AtomicU64::new(0)),
+            buffer_underruns: Arc::new(AtomicU64::new(0)),
+            nam_runtime_status: Arc::new(Mutex::new("引擎待命中".to_string())),
         }
+    }
+
+    pub fn reset_xruns(&self) {
+        self.callback_xruns.store(0, Ordering::SeqCst);
+        self.callback_overruns.store(0, Ordering::SeqCst);
+        self.buffer_underruns.store(0, Ordering::SeqCst);
     }
 
     pub fn status(&self) -> RoutingStatus {
@@ -215,6 +260,8 @@ impl LiveRoutingEngine {
         self.current_config = config.clone();
         self.hardware_disconnected.store(false, Ordering::SeqCst);
         self.callback_xruns.store(0, Ordering::SeqCst);
+        self.callback_overruns.store(0, Ordering::SeqCst);
+        self.buffer_underruns.store(0, Ordering::SeqCst);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
@@ -245,6 +292,9 @@ impl LiveRoutingEngine {
         let host_status = Arc::clone(&self.status);
         let host_disc = Arc::clone(&self.hardware_disconnected);
         let host_xruns = Arc::clone(&self.callback_xruns);
+        let host_overruns = Arc::clone(&self.callback_overruns);
+        let host_underruns = Arc::clone(&self.buffer_underruns);
+        let host_nam_status = Arc::clone(&self.nam_runtime_status);
 
         let host_thread = thread::spawn(move || {
             let init_res = (|| -> Result<(Option<Stream>, Stream, RoutingStatus, u32, f64), AudioError> {
@@ -270,7 +320,7 @@ impl LiveRoutingEngine {
                     .output_channel_start
                     .min(out_channels.saturating_sub(1));
 
-                let in_rb = HeapRb::<f32>::new(32768);
+                let in_rb = HeapRb::<f32>::new(65536);
                 let (mut in_prod, mut in_cons) = in_rb.split();
 
                 let (in_stream, in_name, in_sr, has_input) =
@@ -288,7 +338,16 @@ impl LiveRoutingEngine {
                         let ch_start = host_cfg.input_channel_start.min(ch.saturating_sub(1));
                         let dev_name = in_dev.name().unwrap_or_else(|_| req_in.clone());
 
-                        let stream_cfg: StreamConfig = in_cfg.clone().into();
+                        let mut stream_cfg: StreamConfig = in_cfg.clone().into();
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            stream_cfg.buffer_size =
+                                BufferSize::Fixed(host_cfg.buffer_frames.clamp(128, 4096));
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            stream_cfg.buffer_size = BufferSize::Default;
+                        }
                         let err_status = Arc::clone(&host_status);
                         let err_fn = move |err: cpal::StreamError| {
                             warn!("input stream error: {err}");
@@ -297,10 +356,15 @@ impl LiveRoutingEngine {
                             }
                         };
 
+                        let mut in_boosted = false;
                         let stream = match in_cfg.sample_format() {
                             SampleFormat::F32 => in_dev.build_input_stream(
                                 &stream_cfg,
                                 move |data: &[f32], _| {
+                                    if !in_boosted {
+                                        boost_audio_thread_priority();
+                                        in_boosted = true;
+                                    }
                                     for frame in data.chunks(ch.max(1)) {
                                         let l = frame.get(ch_start).copied().unwrap_or(0.0);
                                         let r = frame.get(ch_start + 1).copied().unwrap_or(l);
@@ -314,6 +378,10 @@ impl LiveRoutingEngine {
                             SampleFormat::I16 => in_dev.build_input_stream(
                                 &stream_cfg,
                                 move |data: &[i16], _| {
+                                    if !in_boosted {
+                                        boost_audio_thread_priority();
+                                        in_boosted = true;
+                                    }
                                     let inv = 1.0 / 32768.0_f32;
                                     for frame in data.chunks(ch.max(1)) {
                                         let l = frame.get(ch_start).copied().unwrap_or(0) as f32 * inv;
@@ -347,6 +415,16 @@ impl LiveRoutingEngine {
 
                 let max_block = 4096usize;
                 let mut engine = DualSlotDspEngine::new(&host_profile, out_sr as f64, max_block)?;
+                if let Ok(mut ns) = host_nam_status.lock() {
+                    *ns = CompiledDspGraph::compile(
+                        &host_profile.graph,
+                        out_sr as f64,
+                        host_profile.guardrails.auto_headroom_margin_db,
+                        64,
+                    )
+                    .map(|g| g.nam_runtime_summary())
+                    .unwrap_or_else(|_| "引擎初始化中".to_string());
+                }
                 engine.set_master_gain_db(host_master_db);
                 engine.set_muted(host_muted);
                 engine.set_global_bypass(host_bypass);
@@ -354,7 +432,7 @@ impl LiveRoutingEngine {
                 let mut generator = SignalGenerator::new(out_sr as f64);
                 generator.set_config(host_gen);
 
-                let target_asrc_fill = (host_cfg.buffer_frames as usize * 3).clamp(512, 2048);
+                let target_asrc_fill = (host_cfg.buffer_frames as usize * 3).clamp(1024, 3072);
                 let mut asrc = AdaptiveAsrcStereo::new(in_sr as f64, out_sr as f64, target_asrc_fill);
                 if has_input {
                     let pre = vec![0.0_f64; target_asrc_fill];
@@ -377,6 +455,8 @@ impl LiveRoutingEngine {
 
                 let disc_flag = Arc::clone(&host_disc);
                 let xrun_counter = Arc::clone(&host_xruns);
+                let overrun_counter = Arc::clone(&host_overruns);
+                let underrun_counter = Arc::clone(&host_underruns);
                 let err_status = Arc::clone(&host_status);
                 let err_disc_flag = Arc::clone(&host_disc);
                 let err_out_name = out_name.clone();
@@ -394,11 +474,29 @@ impl LiveRoutingEngine {
                     }
                 };
 
-                let out_stream_cfg: StreamConfig = out_default_cfg.clone().into();
+                let mut out_stream_cfg: StreamConfig = out_default_cfg.clone().into();
+                #[cfg(not(target_os = "windows"))]
+                {
+                    out_stream_cfg.buffer_size =
+                        BufferSize::Fixed(host_cfg.buffer_frames.clamp(128, 4096));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    out_stream_cfg.buffer_size = BufferSize::Default;
+                }
+                let mut out_boosted = false;
+                let mut prev_asrc_xruns = 0u64;
+                let mut cpu_ema = 0.0_f64;
                 let out_stream = match out_default_cfg.sample_format() {
                     SampleFormat::F32 => out_device.build_output_stream(
                         &out_stream_cfg,
                         move |data: &mut [f32], _| {
+                            if !out_boosted {
+                                boost_audio_thread_priority();
+                                out_boosted = true;
+                            }
+                            let cb_start = Instant::now();
+
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
                                     EngineCommand::SwapProfile {
@@ -434,9 +532,19 @@ impl LiveRoutingEngine {
                                 if use_asrc {
                                     asrc.push_input(&cb_raw_in_l[..avail_pairs], &cb_raw_in_r[..avail_pairs]);
                                     asrc.pull_output(&mut cb_in_l[..frames], &mut cb_in_r[..frames]);
-                                    xrun_counter.store(asrc.xruns(), Ordering::Relaxed);
+                                    let cur_asrc = asrc.xruns();
+                                    if cur_asrc > prev_asrc_xruns {
+                                        let delta = cur_asrc - prev_asrc_xruns;
+                                        prev_asrc_xruns = cur_asrc;
+                                        underrun_counter.fetch_add(delta, Ordering::Relaxed);
+                                        xrun_counter.fetch_add(delta, Ordering::Relaxed);
+                                    }
                                 } else {
                                     let take = avail_pairs.min(frames);
+                                    if take < frames {
+                                        underrun_counter.fetch_add(1, Ordering::Relaxed);
+                                        xrun_counter.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     cb_in_l[..take].copy_from_slice(&cb_raw_in_l[..take]);
                                     cb_in_r[..take].copy_from_slice(&cb_raw_in_r[..take]);
                                     cb_in_l[take..frames].fill(0.0);
@@ -471,10 +579,27 @@ impl LiveRoutingEngine {
                                 }
                             }
 
+                            // Measure exact real-time callback CPU load against audio block budget
+                            let elapsed_us = cb_start.elapsed().as_secs_f64() * 1_000_000.0;
+                            let budget_us = ((frames.max(1) as f64) / (out_sr.max(1) as f64)) * 1_000_000.0;
+                            let load_pct = (elapsed_us / budget_us) * 100.0;
+                            cpu_ema = if load_pct > cpu_ema {
+                                cpu_ema * 0.4 + load_pct * 0.6
+                            } else {
+                                cpu_ema * 0.92 + load_pct * 0.08
+                            };
+                            if elapsed_us > budget_us * 0.95 {
+                                overrun_counter.fetch_add(1, Ordering::Relaxed);
+                                xrun_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+
                             let xruns = xrun_counter.load(Ordering::Relaxed);
+                            let overruns = overrun_counter.load(Ordering::Relaxed);
+                            let underruns = underrun_counter.load(Ordering::Relaxed);
                             let drift = asrc.drift_ppm() as f32;
                             let ah = engine.auto_headroom_db() as f32;
                             let gd = engine.active_guard_db() as f32;
+                            let cpu_f32 = cpu_ema.clamp(0.0, 999.0) as f32;
                             for i in 0..frames {
                                 let _ = tel_prod.try_push(TelemetryFrame {
                                     in_l: cb_in_l[i] as f32,
@@ -486,7 +611,10 @@ impl LiveRoutingEngine {
                                     auto_headroom_db: ah,
                                     guard_atten_db: gd,
                                     asrc_drift_ppm: drift,
+                                    dsp_cpu_load_pct: cpu_f32,
                                     xruns,
+                                    callback_overruns: overruns,
+                                    buffer_underruns: underruns,
                                 });
                             }
                         },
@@ -562,6 +690,7 @@ impl LiveRoutingEngine {
 
         let tel_stop = Arc::clone(&stop_flag);
         let tel_latest = Arc::clone(&self.telemetry_latest);
+        let tel_nam_status = Arc::clone(&self.nam_runtime_status);
         let tel_thread = thread::spawn(move || {
             let mut meter = TelemetryMeter::new(out_sr);
             let mut in_l = Vec::with_capacity(2048);
@@ -581,7 +710,10 @@ impl LiveRoutingEngine {
                 let mut auto_head = 0.0_f64;
                 let mut guard_db = 0.0_f64;
                 let mut drift_ppm = 0.0_f64;
+                let mut cpu_pct = 0.0_f64;
                 let mut xruns = 0u64;
+                let mut overruns = 0u64;
+                let mut underruns = 0u64;
 
                 while let Some(f) = tel_cons.try_pop() {
                     in_l.push(f.in_l as f64);
@@ -593,13 +725,20 @@ impl LiveRoutingEngine {
                     auto_head = f.auto_headroom_db as f64;
                     guard_db = f.guard_atten_db as f64;
                     drift_ppm = f.asrc_drift_ppm as f64;
+                    cpu_pct = cpu_pct.max(f.dsp_cpu_load_pct as f64);
                     xruns = f.xruns;
+                    overruns = f.callback_overruns;
+                    underruns = f.buffer_underruns;
                     if out_l.len() >= 2048 {
                         break;
                     }
                 }
 
                 if !out_l.is_empty() {
+                    let nam_str = tel_nam_status
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     let snap = meter.update(
                         &in_l,
                         &in_r,
@@ -611,6 +750,10 @@ impl LiveRoutingEngine {
                         guard_db,
                         latency_ms,
                         xruns,
+                        cpu_pct,
+                        overruns,
+                        underruns,
+                        nam_str,
                         drift_ppm,
                         Vec::<NodeTelemetry>::new(),
                     );
@@ -649,6 +792,13 @@ impl LiveRoutingEngine {
             new_profile.guardrails.auto_headroom_margin_db,
             4096,
         )?;
+        let nam_summary = compiled.nam_runtime_summary();
+        if let Ok(mut ns) = self.nam_runtime_status.lock() {
+            *ns = nam_summary.clone();
+        }
+        if let Ok(mut tl) = self.telemetry_latest.lock() {
+            tl.nam_runtime_status = nam_summary;
+        }
 
         if let Some(tx) = &self.cmd_tx {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);

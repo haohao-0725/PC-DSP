@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { FileAudio, Flame, HelpCircle, Plug, RefreshCw, Sparkles } from 'lucide-react';
+import { CheckCircle2, FileAudio, Flame, HelpCircle, Plug, RefreshCw, Sparkles } from 'lucide-react';
 import tubeFaceplateImg from '../assets/vacuum-tube.jpg';
 import type {
   BundledNamModel,
@@ -12,7 +12,7 @@ import type {
 import { StudioKnob } from './StudioKnob';
 
 // =========================================================================
-// 1. Studio Compressor Visual Inspector (Interactive Transfer Curve + Knobs)
+// 1. Studio Compressor Visual Inspector (Generous Transfer Curve + Knobs)
 // =========================================================================
 
 export function CompressorVisualEditor({
@@ -33,8 +33,8 @@ export function CompressorVisualEditor({
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(220, Math.floor(rect.width));
-    const h = Math.max(180, Math.floor(rect.height));
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(220, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -45,10 +45,10 @@ export function CompressorVisualEditor({
     ctx.fillStyle = '#0d0f12';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 34;
-    const padR = 14;
-    const padT = 14;
-    const padB = 24;
+    const padL = 38;
+    const padR = 16;
+    const padT = 18;
+    const padB = 26;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
     const minDb = -60;
@@ -56,8 +56,7 @@ export function CompressorVisualEditor({
     const toX = (db: number) => padL + ((db - minDb) / (maxDb - minDb)) * pw;
     const toY = (db: number) => padT + (1 - (db - minDb) / (maxDb - minDb)) * ph;
 
-    // Gridlines every 12 dB
-    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.font = '10px "JetBrains Mono", monospace';
     for (let db = -60; db <= 0; db += 12) {
       const x = Math.round(toX(db)) + 0.5;
       const y = Math.round(toY(db)) + 0.5;
@@ -73,10 +72,10 @@ export function CompressorVisualEditor({
       ctx.fillStyle = '#737c8a';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`${db}`, x, padT + ph + 5);
+      ctx.fillText(`${db}`, x, padT + ph + 6);
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${db}`, padL - 5, y);
+      ctx.fillText(`${db}`, padL - 6, y);
     }
 
     // 1:1 Unity diagonal reference line
@@ -88,10 +87,9 @@ export function CompressorVisualEditor({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Threshold vertical guide
     const tx = Math.round(toX(kind.thresholdDb)) + 0.5;
-    ctx.strokeStyle = 'rgba(234,179,8,0.4)';
-    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = 'rgba(234,179,8,0.45)';
+    ctx.setLineDash([3, 3]);
     ctx.beginPath();
     ctx.moveTo(tx, padT);
     ctx.lineTo(tx, padT + ph);
@@ -99,7 +97,7 @@ export function CompressorVisualEditor({
     ctx.setLineDash([]);
 
     const autoGain = kind.autoMakeup
-      ? (-kind.thresholdDb * (1 - 1 / Math.max(1, kind.ratio))) * 0.45
+      ? -kind.thresholdDb * (1 - 1 / Math.max(1, kind.ratio)) * 0.45
       : 0;
     const totalMakeup = kind.makeupDb + autoGain;
 
@@ -116,7 +114,6 @@ export function CompressorVisualEditor({
       return Math.max(-60, Math.min(0, inDb + gr + totalMakeup));
     };
 
-    // Shaded compression zone between unity and compressed curve
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, pw, ph);
@@ -135,9 +132,8 @@ export function CompressorVisualEditor({
     ctx.closePath();
     ctx.fill();
 
-    // Transfer Curve
     ctx.strokeStyle = '#34c77b';
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
     for (let db = -60; db <= 0; db += 0.5) {
       const x = toX(db);
@@ -147,17 +143,15 @@ export function CompressorVisualEditor({
     }
     ctx.stroke();
 
-    // Threshold knee handle dot
     ctx.beginPath();
-    ctx.arc(toX(kind.thresholdDb), toY(evalOut(kind.thresholdDb)), 4.5, 0, Math.PI * 2);
+    ctx.arc(toX(kind.thresholdDb), toY(evalOut(kind.thresholdDb)), 5.5, 0, Math.PI * 2);
     ctx.fillStyle = '#eab308';
     ctx.fill();
 
-    // Live operating signal dot
     const liveIn = Math.max(-60, Math.min(0, Math.max(telemetry.inputPeakLDb, telemetry.inputPeakRDb)));
     if (liveIn > -59.5) {
       ctx.beginPath();
-      ctx.arc(toX(liveIn), toY(evalOut(liveIn)), 5, 0, Math.PI * 2);
+      ctx.arc(toX(liveIn), toY(evalOut(liveIn)), 6, 0, Math.PI * 2);
       ctx.fillStyle = '#eceff4';
       ctx.fill();
       ctx.strokeStyle = '#34c77b';
@@ -171,33 +165,30 @@ export function CompressorVisualEditor({
   const grPct = Math.min(100, (Math.abs(telemetry.compGrDb) / 24) * 100);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4 items-center">
-      {/* Left: Transfer Curve + Live GR Meter */}
-      <div className="flex gap-2.5 h-[206px]">
-        <div className="flex-1 bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+    <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,42%)_1fr] gap-5 items-center">
+      <div className="flex gap-3 h-[265px]">
+        <div className="flex-1 bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
           <canvas ref={canvasRef} className="w-full h-full block" />
-          <div className="pointer-events-none absolute top-1.5 left-10 text-[10px] font-mono-num text-[#a0a8b4]">
+          <div className="pointer-events-none absolute top-2 left-11 text-xs font-mono-num text-[#a0a8b4]">
             動態轉移曲線 (In → Out dB)
           </div>
         </div>
-        {/* Live GR bar */}
-        <div className="w-8 bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] p-1 flex flex-col items-center justify-between">
-          <span className="text-[9px] font-mono-num text-[#eab308]">GR</span>
-          <div className="flex-1 w-3 my-1 bg-[#171a1f] rounded-sm relative overflow-hidden">
+        <div className="w-11 bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] p-1.5 flex flex-col items-center justify-between">
+          <span className="text-[11px] font-mono-num text-[#eab308] font-medium">GR</span>
+          <div className="flex-1 w-4 my-1.5 bg-[#171a1f] rounded-sm relative overflow-hidden">
             <div
               className="absolute top-0 left-0 right-0 bg-[#eab308] transition-[height] duration-75"
               style={{ height: `${grPct}%` }}
             />
           </div>
-          <span className="text-[9px] font-mono-num text-[#eceff4]">
+          <span className="text-[11px] font-mono-num text-[#eceff4]">
             {telemetry.compGrDb.toFixed(1)}
           </span>
         </div>
       </div>
 
-      {/* Right: Studio Rotary Knobs */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap gap-3">
+      <div className="space-y-4">
+        <div className="flex flex-wrap gap-4">
           <StudioKnob
             label="門檻 Threshold"
             value={kind.thresholdDb}
@@ -290,7 +281,7 @@ export function CompressorVisualEditor({
           />
         </div>
 
-        <label className="inline-flex items-center gap-2 text-xs text-[#a0a8b4] cursor-pointer">
+        <label className="inline-flex items-center gap-2 text-sm text-[#a0a8b4] cursor-pointer">
           <input
             type="checkbox"
             checked={kind.autoMakeup}
@@ -304,7 +295,7 @@ export function CompressorVisualEditor({
 }
 
 // =========================================================================
-// 2. True-Peak Brickwall Limiter Visual Inspector
+// 2. True-Peak Brickwall Limiter Visual Inspector (Enlarged Console Scale!)
 // =========================================================================
 
 export function LimiterVisualEditor({
@@ -325,8 +316,8 @@ export function LimiterVisualEditor({
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(220, Math.floor(rect.width));
-    const h = Math.max(170, Math.floor(rect.height));
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(220, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -337,19 +328,19 @@ export function LimiterVisualEditor({
     ctx.fillStyle = '#0d0f12';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 34;
-    const padR = 14;
-    const padT = 14;
-    const padB = 24;
+    const padL = 38;
+    const padR = 16;
+    const padT = 18;
+    const padB = 26;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
-    const toX = (db: number) => padL + ((db + 24) / 30) * pw; // -24..+6
-    const toY = (db: number) => padT + (1 - (db + 24) / 26) * ph; // -24..+2
+    const toX = (db: number) => padL + ((db + 24) / 30) * pw;
+    const toY = (db: number) => padT + (1 - (db + 24) / 26) * ph;
 
-    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.font = '10px "JetBrains Mono", monospace';
     for (let db = -24; db <= 6; db += 6) {
       const x = Math.round(toX(db)) + 0.5;
-      ctx.strokeStyle = db === 0 ? 'rgba(229,72,77,0.3)' : 'rgba(236,239,244,0.06)';
+      ctx.strokeStyle = db === 0 ? 'rgba(229,72,77,0.32)' : 'rgba(236,239,244,0.06)';
       ctx.beginPath();
       ctx.moveTo(x, padT);
       ctx.lineTo(x, padT + ph);
@@ -357,7 +348,7 @@ export function LimiterVisualEditor({
       ctx.fillStyle = '#737c8a';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`${db > 0 ? '+' : ''}${db}`, x, padT + ph + 5);
+      ctx.fillText(`${db > 0 ? '+' : ''}${db}`, x, padT + ph + 6);
     }
     for (let db = -24; db <= 0; db += 6) {
       const y = Math.round(toY(db)) + 0.5;
@@ -369,71 +360,82 @@ export function LimiterVisualEditor({
       ctx.fillStyle = db === 0 ? '#e5484d' : '#737c8a';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${db}`, padL - 5, y);
+      ctx.fillText(`${db}`, padL - 6, y);
     }
 
-    // Danger red roof above ceiling
     const ceilY = toY(kind.ceilingDbtp);
-    ctx.fillStyle = 'rgba(229,72,77,0.12)';
+    ctx.fillStyle = 'rgba(229,72,77,0.13)';
     ctx.fillRect(padL, padT, pw, Math.max(0, ceilY - padT));
 
     ctx.strokeStyle = '#f59e0b';
     ctx.setLineDash([4, 3]);
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(padL, ceilY);
     ctx.lineTo(padL + pw, ceilY);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Brickwall transfer line
     ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = 2.8;
     ctx.beginPath();
     ctx.moveTo(toX(-24), toY(-24));
     ctx.lineTo(toX(kind.ceilingDbtp), ceilY);
     ctx.lineTo(toX(6), ceilY);
     ctx.stroke();
 
-    // Ceiling knee marker
     ctx.beginPath();
-    ctx.arc(toX(kind.ceilingDbtp), ceilY, 4.5, 0, Math.PI * 2);
+    ctx.arc(toX(kind.ceilingDbtp), ceilY, 5.5, 0, Math.PI * 2);
     ctx.fillStyle = '#f59e0b';
     ctx.fill();
 
+    // Live operating True-Peak indicator dot
+    if (telemetry.truePeakDbtp > -24) {
+      const clampedTp = Math.max(-24, Math.min(6, telemetry.truePeakDbtp));
+      const outY = toY(Math.min(clampedTp, kind.ceilingDbtp));
+      ctx.beginPath();
+      ctx.arc(toX(clampedTp), outY, 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#eceff4';
+      ctx.fill();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
     ctx.restore();
-  }, [kind.ceilingDbtp]);
+  }, [kind.ceilingDbtp, telemetry.truePeakDbtp]);
 
   const grPct = Math.min(100, (Math.abs(telemetry.limiterGrDb) / 18) * 100);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4 items-center">
-      <div className="flex gap-2.5 h-[196px]">
-        <div className="flex-1 bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+    <div className="grid grid-cols-1 lg:grid-cols-[minmax(360px,42%)_1fr] gap-5 items-center">
+      <div className="flex gap-3 h-[255px]">
+        <div className="flex-1 bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
           <canvas ref={canvasRef} className="w-full h-full block" />
-          <div className="pointer-events-none absolute top-1.5 left-10 text-[10px] font-mono-num text-[#f59e0b]">
-            磚牆上限 {kind.ceilingDbtp.toFixed(1)} dBTP
+          <div className="pointer-events-none absolute top-2 left-11 text-xs font-mono-num text-[#f59e0b] font-medium">
+            磚牆安全上限 {kind.ceilingDbtp.toFixed(1)} dBTP
           </div>
         </div>
-        <div className="w-8 bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] p-1 flex flex-col items-center justify-between">
-          <span className="text-[9px] font-mono-num text-[#f59e0b]">GR</span>
-          <div className="flex-1 w-3 my-1 bg-[#171a1f] rounded-sm relative overflow-hidden">
+        <div className="w-11 bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] p-1.5 flex flex-col items-center justify-between">
+          <span className="text-[11px] font-mono-num text-[#f59e0b] font-medium">GR</span>
+          <div className="flex-1 w-4 my-1.5 bg-[#171a1f] rounded-sm relative overflow-hidden">
             <div
               className="absolute top-0 left-0 right-0 bg-[#f59e0b] transition-[height] duration-75"
               style={{ height: `${grPct}%` }}
             />
           </div>
-          <span className="text-[9px] font-mono-num text-[#eceff4]">
+          <span className="text-[11px] font-mono-num text-[#eceff4]">
             {telemetry.limiterGrDb.toFixed(1)}
           </span>
         </div>
       </div>
 
-      <div className="space-y-3">
-        <p className="text-xs text-[#a0a8b4]">
-          4x 超取樣 Lookahead 磚牆限幅器：保證任何瞬態峰值皆不會超過安全天花板，避免數位削波與傷害單體。
+      <div className="space-y-4">
+        <p className="text-sm text-[#a0a8b4] leading-relaxed">
+          4x 超取樣 Lookahead 磚牆限幅器：保證任何瞬態峰值皆不會超過安全天花板，杜絕數位削波並保護近場監聽單體。
         </p>
-        <div className="flex flex-wrap gap-4">
+
+        <div className="flex flex-wrap items-center gap-6">
           <StudioKnob
             label="輸出上限 Ceiling"
             value={kind.ceilingDbtp}
@@ -468,6 +470,17 @@ export function LimiterVisualEditor({
             accent="#34c77b"
             onChange={(v) => onChange({ ...kind, lookaheadMs: v })}
           />
+
+          <div className="bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] rounded-md px-4 py-3 space-y-1.5 min-w-[165px]">
+            <div className="text-xs text-[#a0a8b4]">即時輸出真峰值</div>
+            <div className="text-lg font-mono-num font-semibold text-[#eceff4]">
+              {telemetry.truePeakDbtp <= -99 ? '-∞' : telemetry.truePeakDbtp.toFixed(1)}{' '}
+              <span className="text-xs text-[#737c8a]">dBTP</span>
+            </div>
+            <div className="text-xs font-mono-num text-[#f59e0b]">
+              壓抑量：{telemetry.limiterGrDb.toFixed(1)} dB
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -494,8 +507,8 @@ export function LinkwitzTransformVisualEditor({
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(260, Math.floor(rect.width));
-    const h = Math.max(170, Math.floor(rect.height));
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -506,9 +519,9 @@ export function LinkwitzTransformVisualEditor({
     ctx.fillStyle = '#0d0f12';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 36;
-    const padR = 14;
-    const padT = 14;
+    const padL = 38;
+    const padR = 16;
+    const padT = 16;
     const padB = 24;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
@@ -518,7 +531,7 @@ export function LinkwitzTransformVisualEditor({
       padL + ((Math.log10(f) - Math.log10(fMin)) / (Math.log10(fMax) - Math.log10(fMin))) * pw;
     const toY = (db: number) => padT + (1 - (Math.max(-24, Math.min(24, db)) + 24) / 48) * ph;
 
-    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.font = '10px "JetBrains Mono", monospace';
     for (const f of [20, 30, 50, 80, 120, 200, 400]) {
       const x = Math.round(toX(f)) + 0.5;
       ctx.strokeStyle = 'rgba(236,239,244,0.06)';
@@ -541,10 +554,9 @@ export function LinkwitzTransformVisualEditor({
       ctx.fillStyle = db === 0 ? '#eceff4' : '#737c8a';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${db > 0 ? '+' : ''}${db}`, padL - 5, y);
+      ctx.fillText(`${db > 0 ? '+' : ''}${db}`, padL - 6, y);
     }
 
-    // 2nd-order HPF magnitude helper: |s^2 / (s^2 + s*w0/Q + w0^2)|
     const hp2Db = (f: number, fc: number, q: number) => {
       const r = f / Math.max(1, fc);
       const r2 = r * r;
@@ -570,9 +582,7 @@ export function LinkwitzTransformVisualEditor({
       ctx.setLineDash([]);
     };
 
-    // Original sealed box rolloff (dotted gray)
-    drawCurve((f) => hp2Db(f, kind.f0Hz, kind.q0), 'rgba(236,239,244,0.45)', 1.6, [3, 3]);
-    // LT Boost filter response (cyan)
+    drawCurve((f) => hp2Db(f, kind.f0Hz, kind.q0), 'rgba(236,239,244,0.48)', 1.8, [3, 3]);
     drawCurve(
       (f) => {
         const ltBoost = hp2Db(f, kind.fpHz, kind.qp) - hp2Db(f, kind.f0Hz, kind.q0);
@@ -583,10 +593,9 @@ export function LinkwitzTransformVisualEditor({
         return ltBoost + subHp;
       },
       '#38bdf8',
-      1.8,
+      2.0,
       [5, 3],
     );
-    // Resulting acoustic extended response (solid emerald)
     drawCurve(
       (f) => {
         const target = hp2Db(f, kind.fpHz, kind.qp);
@@ -597,7 +606,7 @@ export function LinkwitzTransformVisualEditor({
         return target + subHp;
       },
       '#34c77b',
-      2.3,
+      2.6,
     );
 
     ctx.restore();
@@ -605,25 +614,25 @@ export function LinkwitzTransformVisualEditor({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-start gap-2 px-3 py-2 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] text-[11px] text-[#a0a8b4]">
+      <div className="flex items-start gap-2.5 px-3 py-2 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] text-xs text-[#a0a8b4]">
         <HelpCircle className="w-4 h-4 text-[#38bdf8] shrink-0 mt-0.5" />
         <span>
           <strong className="text-[#eceff4]">什麼是 Linkwitz Transform？</strong>
-          小型密封箱體喇叭在箱體諧振頻率（f0，例如您的 2L 同軸箱約 123 Hz）以下低頻會自然滾降；本模組以精準 64-bit 濾波將低頻延伸至目標頻率（fp，如 40 Hz），同時可搭配次聲波高通保護單體衝程。若使用耳機或不需要延伸低頻，可直接停用或刪除此節點。
+          小型密封箱喇叭在箱體諧振頻率（f0，例如 2L 密封箱約 123 Hz）以下低頻會自然滾降；本模組以單顆精準濾波將低頻延伸至目標 fp（如 40 Hz），同時搭配次聲波高通保護單體衝程。若不需要延伸低頻，直接停用或刪除本節點即可。
         </span>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[290px_1fr] gap-4 items-center">
-        <div className="h-[185px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(360px,45%)_1fr] gap-5 items-center">
+        <div className="h-[220px] bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
           <canvas ref={canvasRef} className="w-full h-full block" />
-          <div className="pointer-events-none absolute top-1.5 right-2 flex items-center gap-2 text-[9px] bg-[#121418]/90 px-1.5 py-0.5 rounded">
-            <span className="text-[#eceff4]/60">··· 原箱體</span>
+          <div className="pointer-events-none absolute top-2 right-2.5 flex items-center gap-3 text-[11px] bg-[#121418]/90 px-2 py-0.5 rounded">
+            <span className="text-[#eceff4]/65">··· 原箱體</span>
             <span className="text-[#38bdf8]">--- 濾波補償</span>
             <span className="text-[#34c77b]">— 延伸結果</span>
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-4">
           <StudioKnob
             label="箱體原始 f0"
             value={kind.f0Hz}
@@ -687,60 +696,83 @@ export function LinkwitzTransformVisualEditor({
 }
 
 // =========================================================================
-// 4. NAM Vacuum Tube Visual Faceplate (With Real Downloaded Community .nam)
+// 4. NAM Vacuum Tube Visual Faceplate (6 Real Community .nam + Live Status!)
 // =========================================================================
 
 export function NamTubeVisualEditor({
   kind,
+  nodeEnabled,
+  telemetry,
   bundledModels,
   onChange,
   onBrowseLocalNam,
 }: {
   kind: Extract<DspNode['kind'], { type: 'namModel' }>;
+  nodeEnabled: boolean;
+  telemetry: TelemetrySnapshot;
   bundledModels: BundledNamModel[];
   onChange: (next: Extract<DspNode['kind'], { type: 'namModel' }>) => void;
   onBrowseLocalNam: () => void;
 }) {
-  // Subtle reactive warmth on the glass tube filament based on Input Drive & Wet mix
-  const warmth = Math.max(0.55, Math.min(1.25, 0.78 + (kind.inputDriveDb / 24) * 0.4 + kind.wetDry * 0.15));
+  const warmth = nodeEnabled
+    ? Math.max(0.65, Math.min(1.28, 0.85 + (kind.inputDriveDb / 24) * 0.35 + kind.wetDry * 0.15))
+    : 0.38;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[175px_1fr] gap-4 items-center">
+    <div className="grid grid-cols-1 lg:grid-cols-[205px_1fr] gap-5 items-start">
       {/* Left: Matte Vacuum Tube Studio Faceplate */}
-      <div className="bg-[#0d0f12] rounded border border-[#f59e0b]/30 p-2 flex flex-col items-center gap-1.5 relative overflow-hidden">
-        <div className="w-36 h-36 rounded overflow-hidden bg-[#0d0f12] flex items-center justify-center">
+      <div className="bg-[#0d0f12] rounded-md border border-[#f59e0b]/35 p-3 flex flex-col items-center gap-2">
+        <div className="w-44 h-44 rounded overflow-hidden bg-[#0d0f12] flex items-center justify-center">
           <img
             src={tubeFaceplateImg}
             alt="真空管前級視覺指示"
-            className="w-full h-full object-contain transition-[filter] duration-150"
-            style={{ filter: `brightness(${warmth.toFixed(2)}) saturate(${(0.9 + kind.wetDry * 0.3).toFixed(2)})` }}
+            className="w-full h-full object-contain transition-[filter] duration-200"
+            style={{
+              filter: `brightness(${warmth.toFixed(2)}) saturate(${(nodeEnabled ? 1.05 : 0.35).toFixed(2)})`,
+            }}
           />
         </div>
-        <div className="text-[10px] font-mono-num text-[#f59e0b] flex items-center gap-1">
-          <Flame className="w-3 h-3" />
-          <span>NEURAL TUBE STAGE</span>
+        <div className="text-xs font-mono-num text-[#f59e0b] flex items-center gap-1.5">
+          <Flame className="w-3.5 h-3.5" />
+          <span>{nodeEnabled ? 'TUBE ACTIVE' : 'TUBE STANDBY'}</span>
+        </div>
+        <div className="text-[11px] text-center text-[#a0a8b4] leading-snug">
+          {nodeEnabled ? '點選上方「運作中」可隨時切回純淨模式' : '目前待機不吃 CPU；點上方「已停用」即刻點燈'}
         </div>
       </div>
 
-      {/* Right: Bundled Real Community .nam Selector + Knobs */}
-      <div className="space-y-3">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#eceff4] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
-              <span>實機真空管 .nam 模型（已內建開源社群真實採樣）</span>
+      {/* Right: Live Verified Engine Status + 6 Real Community .nam Models + Knobs */}
+      <div className="space-y-3.5">
+        {/* Live verified runtime indicator (proves whether neural inference is truly running!) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2
+              className={`w-4 h-4 shrink-0 ${
+                nodeEnabled ? 'text-[#34c77b]' : 'text-[#737c8a]'
+              }`}
+            />
+            <span className="text-[#a0a8b4] shrink-0">引擎驗證狀態：</span>
+            <span className="font-mono-num text-[#eceff4] truncate">
+              {telemetry.namRuntimeStatus}
             </span>
-            <button
-              type="button"
-              onClick={onBrowseLocalNam}
-              className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] bg-[#20242b] hover:bg-[#2b313c] border border-[#f59e0b]/40 text-[#f59e0b] cursor-pointer"
-            >
-              <FileAudio className="w-3.5 h-3.5" />
-              <span>匯入其他 .nam 檔案…</span>
-            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onBrowseLocalNam}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded text-xs bg-[#20242b] hover:bg-[#2b313c] border border-[#f59e0b]/45 text-[#f59e0b] cursor-pointer shrink-0"
+          >
+            <FileAudio className="w-3.5 h-3.5" />
+            <span>匯入其他 .nam 檔案…</span>
+          </button>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-[#eceff4] flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
+            <span>內建 6 組開源社群真實硬體採樣（前 4 組為桌面監聽推薦：無箱體全頻寬、超低 CPU）</span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
             {bundledModels.map((m) => {
               const active = kind.modelPath === m.uri;
               return (
@@ -754,16 +786,26 @@ export function NamTubeVisualEditor({
                       modelName: m.displayName,
                     })
                   }
-                  className={`p-2 rounded text-left border transition-colors cursor-pointer ${
+                  className={`p-2.5 rounded-md text-left border transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#f59e0b]/15 border-[#f59e0b]/60 text-[#eceff4]'
-                      : 'bg-[#0d0f12] border-[rgba(236,239,244,0.08)] text-[#a0a8b4] hover:border-[rgba(236,239,244,0.2)]'
+                      ? 'bg-[#f59e0b]/15 border-[#f59e0b]/65 text-[#eceff4]'
+                      : 'bg-[#0d0f12] border-[rgba(236,239,244,0.08)] text-[#a0a8b4] hover:border-[rgba(236,239,244,0.22)]'
                   }`}
                 >
-                  <div className="text-[11px] font-medium truncate text-[#eceff4]">{m.displayName}</div>
-                  <div className="text-[10px] text-[#737c8a] truncate mt-0.5">{m.source}</div>
-                  <div className="text-[9px] font-mono-num text-[#f59e0b] mt-0.5">
-                    {m.architecture} · {m.parameterCount.toLocaleString()} params
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-xs font-semibold truncate text-[#eceff4]">
+                      {m.displayName}
+                    </span>
+                    <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-[#171a1f] text-[#f59e0b] shrink-0">
+                      {m.cpuTier}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#a0a8b4] mt-1 line-clamp-2 leading-snug">
+                    {m.subtitle}
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono-num text-[#737c8a] mt-1.5">
+                    <span className="text-[#38bdf8]">{m.toneTag}</span>
+                    <span>{m.parameterCount.toLocaleString()} params</span>
                   </div>
                 </button>
               );
@@ -771,13 +813,13 @@ export function NamTubeVisualEditor({
           </div>
 
           {kind.modelPath && !kind.modelPath.startsWith('builtin://') && (
-            <div className="text-[10px] font-mono-num text-[#34c77b] bg-[#0d0f12] px-2 py-1 rounded border border-[#34c77b]/30 truncate">
+            <div className="text-xs font-mono-num text-[#34c77b] bg-[#0d0f12] px-2.5 py-1.5 rounded border border-[#34c77b]/30 truncate">
               自訂外部模型：{kind.modelName} ({kind.modelPath})
             </div>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 pt-1">
+        <div className="flex flex-wrap items-center gap-5 pt-1">
           <StudioKnob
             label="輸入推動 Drive"
             value={kind.inputDriveDb}
@@ -801,7 +843,7 @@ export function NamTubeVisualEditor({
             onChange={(v) => onChange({ ...kind, outputTrimDb: v })}
           />
           <StudioKnob
-            label="染色濕度 Wet"
+            label="節點內濕度 Wet"
             value={Math.round(kind.wetDry * 100)}
             min={0}
             max={100}
@@ -812,21 +854,29 @@ export function NamTubeVisualEditor({
             onChange={(v) => onChange({ ...kind, wetDry: v / 100 })}
           />
 
-          <div className="space-y-1 text-[11px]">
-            <span className="text-[#a0a8b4] block">超取樣抗混疊</span>
-            <div className="flex gap-1">
+          <div className="space-y-2 text-xs">
+            <label className="flex items-center gap-2 cursor-pointer text-[#eceff4]">
+              <input
+                type="checkbox"
+                checked={kind.autoLoudnessMatch}
+                onChange={(e) => onChange({ ...kind, autoLoudnessMatch: e.target.checked })}
+              />
+              <span>自動響度對齊（開關真空管不忽大忽小）</span>
+            </label>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[#a0a8b4]">超取樣：</span>
               {[1, 2].map((os) => (
                 <button
                   key={os}
                   type="button"
                   onClick={() => onChange({ ...kind, oversampling: os })}
-                  className={`px-2.5 py-1 rounded border font-mono-num cursor-pointer ${
+                  className={`px-2.5 py-1 rounded border font-mono-num text-xs cursor-pointer ${
                     kind.oversampling === os
                       ? 'bg-[#20242b] border-[#f59e0b]/50 text-[#f59e0b]'
                       : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#737c8a]'
                   }`}
                 >
-                  {os === 1 ? '1x (低 CPU)' : '2x 抗混疊'}
+                  {os === 1 ? '1x（最省 CPU）' : '2x 抗混疊'}
                 </button>
               ))}
             </div>
@@ -857,8 +907,8 @@ export function CrossoverVisualEditor({
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(165, Math.floor(rect.height));
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -869,10 +919,10 @@ export function CrossoverVisualEditor({
     ctx.fillStyle = '#0d0f12';
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 34;
-    const padR = 14;
-    const padT = 14;
-    const padB = 22;
+    const padL = 36;
+    const padR = 16;
+    const padT = 16;
+    const padB = 24;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
     const fMin = 20;
@@ -881,7 +931,7 @@ export function CrossoverVisualEditor({
       padL + ((Math.log10(f) - Math.log10(fMin)) / (Math.log10(fMax) - Math.log10(fMin))) * pw;
     const toY = (db: number) => padT + (1 - (Math.max(-36, Math.min(6, db)) + 36) / 42) * ph;
 
-    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.font = '10px "JetBrains Mono", monospace';
     for (const f of [20, 40, 80, 150, 300, 600, 1000]) {
       const x = Math.round(toX(f)) + 0.5;
       ctx.strokeStyle = 'rgba(236,239,244,0.06)';
@@ -892,7 +942,7 @@ export function CrossoverVisualEditor({
       ctx.fillStyle = '#737c8a';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(f >= 1000 ? '1k' : `${f}`, x, padT + ph + 4);
+      ctx.fillText(f >= 1000 ? '1k' : `${f}`, x, padT + ph + 5);
     }
 
     const order =
@@ -906,7 +956,6 @@ export function CrossoverVisualEditor({
     const evalMagDb = (f: number, isHigh: boolean) => {
       const r = isHigh ? kind.crossoverHz / f : f / kind.crossoverHz;
       if (isLr) {
-        // LR(2N) = cascade of two BW(N): -6 dB at fc
         const halfOrder = order / 2;
         const bw = 1 / Math.sqrt(1 + Math.pow(r, 2 * halfOrder));
         return 20 * Math.log10(Math.max(1e-6, bw * bw));
@@ -915,9 +964,8 @@ export function CrossoverVisualEditor({
       return 20 * Math.log10(Math.max(1e-6, bw));
     };
 
-    // High-pass (Main L/R)
     ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
     for (let i = 0; i <= 120; i++) {
       const f = fMin * Math.pow(fMax / fMin, i / 120);
@@ -928,9 +976,8 @@ export function CrossoverVisualEditor({
     }
     ctx.stroke();
 
-    // Low-pass (Sub)
     ctx.strokeStyle = '#f59e0b';
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = 2.6;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
     for (let i = 0; i <= 120; i++) {
@@ -943,7 +990,6 @@ export function CrossoverVisualEditor({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Crossover line
     const cx = Math.round(toX(kind.crossoverHz)) + 0.5;
     ctx.strokeStyle = 'rgba(236,239,244,0.28)';
     ctx.beginPath();
@@ -955,16 +1001,16 @@ export function CrossoverVisualEditor({
   }, [kind]);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4 items-center">
-      <div className="h-[175px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+    <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,42%)_1fr] gap-5 items-center">
+      <div className="h-[225px] bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
         <canvas ref={canvasRef} className="w-full h-full block" />
-        <div className="pointer-events-none absolute top-1.5 right-2 flex gap-2 text-[9px] bg-[#121418]/90 px-1.5 py-0.5 rounded">
+        <div className="pointer-events-none absolute top-2 right-2.5 flex gap-3 text-[11px] bg-[#121418]/90 px-2 py-0.5 rounded">
           <span className="text-[#38bdf8]">— 主喇叭 HPF</span>
           <span className="text-[#f59e0b]">--- 超低音 LPF</span>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-4">
+      <div className="flex flex-wrap items-center gap-5">
         <StudioKnob
           label="分頻點 Freq"
           value={kind.crossoverHz}
@@ -977,9 +1023,9 @@ export function CrossoverVisualEditor({
           onChange={(v) => onChange({ ...kind, crossoverHz: v })}
         />
 
-        <div className="space-y-2 text-xs">
-          <span className="text-[#a0a8b4] block text-[11px]">分頻濾波斜率</span>
-          <div className="flex flex-wrap gap-1.5">
+        <div className="space-y-2.5 text-xs">
+          <span className="text-[#a0a8b4] block font-medium">分頻濾波斜率</span>
+          <div className="flex flex-wrap gap-2">
             {(
               [
                 { id: 'lr2_12dB', label: 'LR2 (12dB)' },
@@ -993,7 +1039,7 @@ export function CrossoverVisualEditor({
                 key={s.id}
                 type="button"
                 onClick={() => onChange({ ...kind, slope: s.id })}
-                className={`px-2 py-1 rounded border font-mono-num text-[11px] cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded border font-mono-num text-xs cursor-pointer ${
                   kind.slope === s.id
                     ? 'bg-[#20242b] border-[#38bdf8]/50 text-[#38bdf8]'
                     : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#a0a8b4]'
@@ -1004,7 +1050,7 @@ export function CrossoverVisualEditor({
             ))}
           </div>
 
-          <label className="flex items-center gap-2 pt-1 cursor-pointer text-[#a0a8b4]">
+          <label className="flex items-center gap-2 pt-1 cursor-pointer text-sm text-[#a0a8b4]">
             <input
               type="checkbox"
               checked={kind.subMonoSum}
@@ -1030,39 +1076,38 @@ export function DelayAlignVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'delayAlign' }>) => void;
 }) {
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4 items-center">
-      {/* Visual L/R distance schematic */}
-      <div className="h-[170px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] p-3 flex flex-col justify-between text-[11px]">
-        <div className="flex justify-between items-start">
-          <div className="text-center space-y-1">
-            <div className="w-10 h-12 mx-auto rounded bg-[#171a1f] border border-[#38bdf8]/60 flex items-center justify-center font-mono-num text-[#38bdf8]">
+    <div className="grid grid-cols-1 lg:grid-cols-[290px_1fr] gap-5 items-center">
+      <div className="h-[210px] bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] p-4 flex flex-col justify-between text-xs">
+        <div className="flex justify-around items-start pt-2">
+          <div className="text-center space-y-1.5">
+            <div className="w-14 h-16 mx-auto rounded bg-[#171a1f] border-2 border-[#38bdf8]/60 flex items-center justify-center font-mono-num text-base text-[#38bdf8]">
               L
             </div>
-            <div className="font-mono-num text-[10px] text-[#38bdf8]">
+            <div className="font-mono-num text-xs text-[#38bdf8]">
               +{kind.delayLMs.toFixed(2)} ms
             </div>
-            <div className="font-mono-num text-[9px] text-[#737c8a]">
+            <div className="font-mono-num text-[11px] text-[#737c8a]">
               {(kind.delayLMs * 34.32).toFixed(1)} cm
             </div>
           </div>
-          <div className="text-center space-y-1">
-            <div className="w-10 h-12 mx-auto rounded bg-[#171a1f] border border-[#f59e0b]/60 flex items-center justify-center font-mono-num text-[#f59e0b]">
+          <div className="text-center space-y-1.5">
+            <div className="w-14 h-16 mx-auto rounded bg-[#171a1f] border-2 border-[#f59e0b]/60 flex items-center justify-center font-mono-num text-base text-[#f59e0b]">
               R
             </div>
-            <div className="font-mono-num text-[10px] text-[#f59e0b]">
+            <div className="font-mono-num text-xs text-[#f59e0b]">
               +{kind.delayRMs.toFixed(2)} ms
             </div>
-            <div className="font-mono-num text-[9px] text-[#737c8a]">
+            <div className="font-mono-num text-[11px] text-[#737c8a]">
               {(kind.delayRMs * 34.32).toFixed(1)} cm
             </div>
           </div>
         </div>
-        <div className="text-center text-[10px] text-[#a0a8b4] pt-2 border-t border-[rgba(236,239,244,0.08)]">
-          聆聽甜蜜點對齊（343.2 m/s）
+        <div className="text-center text-xs text-[#a0a8b4] pt-2 border-t border-[rgba(236,239,244,0.08)]">
+          聆聽甜蜜點距離對齊（聲速 343.2 m/s）
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-4">
+      <div className="flex flex-wrap items-center gap-5">
         <StudioKnob
           label="左聲道延遲 L"
           value={kind.delayLMs}
@@ -1110,11 +1155,11 @@ export function DelayAlignVisualEditor({
           onChange={(v) => onChange({ ...kind, gainRDb: v })}
         />
 
-        <div className="flex flex-col gap-1.5 text-xs">
+        <div className="flex flex-col gap-2 text-xs">
           <button
             type="button"
             onClick={() => onChange({ ...kind, polarityL: !kind.polarityL })}
-            className={`px-2.5 py-1 rounded border font-mono-num cursor-pointer ${
+            className={`px-3 py-1.5 rounded border font-mono-num cursor-pointer ${
               kind.polarityL
                 ? 'bg-[#38bdf8]/20 border-[#38bdf8]/50 text-[#38bdf8]'
                 : 'bg-[#0d0f12] border-[rgba(236,239,244,0.12)] text-[#a0a8b4]'
@@ -1125,7 +1170,7 @@ export function DelayAlignVisualEditor({
           <button
             type="button"
             onClick={() => onChange({ ...kind, polarityR: !kind.polarityR })}
-            className={`px-2.5 py-1 rounded border font-mono-num cursor-pointer ${
+            className={`px-3 py-1.5 rounded border font-mono-num cursor-pointer ${
               kind.polarityR
                 ? 'bg-[#f59e0b]/20 border-[#f59e0b]/50 text-[#f59e0b]'
                 : 'bg-[#0d0f12] border-[rgba(236,239,244,0.12)] text-[#a0a8b4]'
@@ -1161,8 +1206,8 @@ export function FirConvolverVisualEditor({
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(130, Math.floor(rect.height));
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(165, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1185,7 +1230,7 @@ export function FirConvolverVisualEditor({
       let maxAbs = 1e-6;
       for (const v of taps) maxAbs = Math.max(maxAbs, Math.abs(v));
       ctx.strokeStyle = '#34c77b';
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
       const showN = Math.min(taps.length, 512);
       for (let i = 0; i < showN; i++) {
@@ -1200,28 +1245,28 @@ export function FirConvolverVisualEditor({
   }, [kind.tapsL]);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4 items-center">
-      <div className="h-[140px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
+    <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,42%)_1fr] gap-5 items-center">
+      <div className="h-[190px] bg-[#0d0f12] rounded-md border border-[rgba(236,239,244,0.1)] relative overflow-hidden">
         <canvas ref={canvasRef} className="w-full h-full block" />
-        <div className="pointer-events-none absolute top-1.5 left-2 text-[10px] font-mono-num text-[#34c77b]">
-          FIR IR ({kind.tapsL.length} taps)
+        <div className="pointer-events-none absolute top-2 left-2.5 text-xs font-mono-num text-[#34c77b]">
+          FIR 脈衝響應 ({kind.tapsL.length} taps)
         </div>
       </div>
 
-      <div className="space-y-3 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="space-y-4 text-sm">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={onLoadWav}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#34c77b]/15 border border-[#34c77b]/40 text-[#34c77b] hover:bg-[#34c77b]/25 cursor-pointer font-medium"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#34c77b]/15 border border-[#34c77b]/40 text-[#34c77b] hover:bg-[#34c77b]/25 cursor-pointer font-medium text-xs"
           >
-            <FileAudio className="w-3.5 h-3.5" />
+            <FileAudio className="w-4 h-4" />
             <span>載入外部 .wav 脈衝響應 (IR)</span>
           </button>
-          <span className="text-[#a0a8b4] font-mono-num">{kind.label}</span>
+          <span className="text-[#a0a8b4] font-mono-num text-xs">{kind.label}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-[#a0a8b4]">相位模式：</span>
           {(
             [
@@ -1234,7 +1279,7 @@ export function FirConvolverVisualEditor({
               key={pm.id}
               type="button"
               onClick={() => onChange({ ...kind, phaseMode: pm.id })}
-              className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded border text-xs cursor-pointer ${
                 kind.phaseMode === pm.id
                   ? 'bg-[#20242b] border-[#34c77b]/50 text-[#34c77b]'
                   : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#a0a8b4]'
@@ -1250,7 +1295,7 @@ export function FirConvolverVisualEditor({
 }
 
 // =========================================================================
-// 8. Preamp / Splitter / Mixer / External Plugin Visual Inspectors
+// 8. Preamp / Mixer / External Plugin Visual Inspectors
 // =========================================================================
 
 export function PreampVisualEditor({
@@ -1263,7 +1308,7 @@ export function PreampVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'preamp' }>) => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-5">
+    <div className="flex flex-wrap items-center gap-6 py-2">
       <StudioKnob
         label="手動前級 Gain"
         value={kind.gainDb}
@@ -1283,11 +1328,13 @@ export function PreampVisualEditor({
         step={0.05}
         defaultValue={0}
         accent="#38bdf8"
-        formatValue={(v) => (Math.abs(v) < 0.02 ? 'C' : v < 0 ? `L ${Math.round(-v * 100)}` : `R ${Math.round(v * 100)}`)}
+        formatValue={(v) =>
+          Math.abs(v) < 0.02 ? 'C' : v < 0 ? `L ${Math.round(-v * 100)}` : `R ${Math.round(v * 100)}`
+        }
         onChange={(v) => onChange({ ...kind, balance: v })}
       />
 
-      <div className="space-y-2 text-xs">
+      <div className="space-y-2.5 text-sm">
         <label className="flex items-center gap-2 cursor-pointer">
           <input
             type="checkbox"
@@ -1323,14 +1370,14 @@ export function MixerVisualEditor({
 }) {
   const wetPct = Math.round((kind.wetDry ?? 0.5) * 100);
   return (
-    <div className="flex flex-wrap items-center gap-6">
-      <div className="flex-1 min-w-[220px] max-w-md space-y-2 text-xs">
+    <div className="flex flex-wrap items-center gap-7 py-2">
+      <div className="flex-1 min-w-[260px] max-w-lg space-y-2.5 text-sm">
         <div className="flex justify-between font-mono-num">
-          <span className="text-[#38bdf8]">乾聲 Dry {100 - wetPct}%</span>
-          <span className="text-[#f59e0b]">並列分支 Wet {wetPct}%</span>
+          <span className="text-[#38bdf8] font-medium">乾淨直通 Dry {100 - wetPct}%</span>
+          <span className="text-[#f59e0b] font-medium">並列染色 Wet {wetPct}%</span>
         </div>
-        <div className="h-2.5 rounded-full overflow-hidden flex bg-[#0d0f12] border border-[rgba(236,239,244,0.1)]">
-          <div style={{ width: `${100 - wetPct}%` }} className="bg-[#38bdf8]/75" />
+        <div className="h-3 rounded-full overflow-hidden flex bg-[#0d0f12] border border-[rgba(236,239,244,0.1)]">
+          <div style={{ width: `${100 - wetPct}%` }} className="bg-[#38bdf8]/80" />
           <div style={{ width: `${wetPct}%` }} className="bg-[#f59e0b]/85" />
         </div>
         <input
@@ -1375,23 +1422,23 @@ export function ExternalPluginVisualEditor({
 }) {
   return (
     <div className="space-y-3 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <Plug className="w-4 h-4 text-[#fb7185]" />
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <Plug className="w-5 h-5 text-[#fb7185]" />
           <div>
-            <div className="font-medium text-[#eceff4]">
+            <div className="text-sm font-medium text-[#eceff4]">
               {kind.name || '尚未綁定外部外掛'}
-              <span className="ml-2 text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-[#0d0f12] text-[#fb7185]">
+              <span className="ml-2 text-[11px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-[#0d0f12] text-[#fb7185]">
                 {kind.format}
               </span>
             </div>
-            <div className="text-[10px] font-mono-num text-[#737c8a] truncate max-w-md">
+            <div className="text-xs font-mono-num text-[#737c8a] truncate max-w-lg mt-0.5">
               {kind.path || '點擊右側按鈕以防崩潰獨立子程序掃描本機 CLAP / VST3 外掛'}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-4">
           <StudioKnob
             label="外掛乾濕 Mix"
             value={Math.round(kind.mix * 100)}
@@ -1407,16 +1454,16 @@ export function ExternalPluginVisualEditor({
             type="button"
             disabled={scanning}
             onClick={onScan}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#fb7185]/15 border border-[#fb7185]/45 text-[#fb7185] hover:bg-[#fb7185]/25 disabled:opacity-50 cursor-pointer"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#fb7185]/15 border border-[#fb7185]/45 text-[#fb7185] hover:bg-[#fb7185]/25 disabled:opacity-50 cursor-pointer font-medium"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${scanning ? 'animate-spin' : ''}`} />
             <span>掃描本機 CLAP / VST3</span>
           </button>
         </div>
       </div>
 
       {scanReport && (
-        <div className="max-h-36 overflow-y-auto bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] p-1.5 space-y-1">
+        <div className="max-h-40 overflow-y-auto bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] p-2 space-y-1">
           {scanReport.plugins.length === 0 ? (
             <div className="p-2 text-[#737c8a]">
               標準外掛目錄（C:\Program Files\Common Files\CLAP、VST3）中未發現外掛。
@@ -1441,7 +1488,7 @@ export function ExternalPluginVisualEditor({
                   <span className="font-medium text-[#eceff4]">{p.name}</span>
                   <span className="text-[#737c8a] ml-2">{p.vendor}</span>
                 </div>
-                <span className="text-[10px] font-mono-num uppercase text-[#fb7185]">
+                <span className="text-[11px] font-mono-num uppercase text-[#fb7185]">
                   {p.format}
                 </span>
               </button>

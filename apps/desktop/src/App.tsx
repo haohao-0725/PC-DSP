@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Cpu,
   GitBranch,
+  Monitor,
   Radio,
   RefreshCw,
   Settings,
@@ -32,6 +34,14 @@ import { ProfileManagerModal } from './components/ProfileManagerModal';
 
 type NavTab = 'studio' | 'calibrate' | 'deviceTest' | 'pa';
 
+const UI_SCALE_OPTIONS = [
+  { value: 1.0, label: '100%' },
+  { value: 1.15, label: '115%' },
+  { value: 1.25, label: '125%' },
+  { value: 1.4, label: '140%' },
+  { value: 1.5, label: '150%' },
+];
+
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
   inputPeakLDb: -120,
   inputPeakRDb: -120,
@@ -49,6 +59,11 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
   volumeGuardAttenDb: 0,
   latencyMs: 0,
   xruns: 0,
+  dspCpuLoadPct: 0,
+  cpuOverload: false,
+  callbackOverruns: 0,
+  bufferUnderruns: 0,
+  namRuntimeStatus: '引擎待命中',
   asrcDriftPpm: 0,
   rtaFreqsHz: [],
   rtaBinsDb: [],
@@ -68,6 +83,42 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('studio');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  // Persisted UI zoom scale (scales root rem cleanly without breaking HiDPI canvas pointer math!)
+  const [uiScale, setUiScale] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem('pcdsp_ui_scale'));
+    return Number.isFinite(saved) && saved >= 0.9 && saved <= 1.6 ? saved : 1.15;
+  });
+
+  // Undo / Redo History Stack for Profile edits (Ctrl+Z / Ctrl+Y)
+  const [undoStack, setUndoStack] = useState<Profile[]>([]);
+  const [redoStack, setRedoStack] = useState<Profile[]>([]);
+  const lastCoalesceTsRef = useRef<number>(0);
+
+  useEffect(() => {
+    document.documentElement.style.fontSize = `${(16 * uiScale).toFixed(2)}px`;
+    window.localStorage.setItem('pcdsp_ui_scale', String(uiScale));
+  }, [uiScale]);
+
+  // Globally disable default browser WebView2 right-click menu & accidental F5/Ctrl+R reload
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      e.preventDefault();
+    };
+    const onBlockReload = (e: KeyboardEvent) => {
+      if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R'))) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('keydown', onBlockReload, true);
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('keydown', onBlockReload, true);
+    };
+  }, []);
 
   const activeProfile = useMemo<Profile | null>(() => {
     if (!boot) return null;
@@ -118,7 +169,7 @@ export default function App() {
     })();
   }, [refreshAnalysis, refreshDevices]);
 
-  // Poll live telemetry at 25 Hz without touching audio thread
+  // Poll live telemetry at 25 Hz
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
@@ -132,29 +183,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Global keyboard shortcuts (ignored while typing in inputs)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key === 'm' || e.key === 'M') {
-        e.preventDefault();
-        void handleToggleMute();
-      } else if (e.key === 'b' || e.key === 'B') {
-        e.preventDefault();
-        void handleToggleBypass();
-      } else if (e.key === 'Escape' && boot?.generator.mode !== 'off') {
-        e.preventDefault();
-        if (boot) {
-          void handleGeneratorChange({ ...boot.generator, mode: 'off' });
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  });
-
-  const persistProfileEdit = useCallback(
+  const commitProfileToBackend = useCallback(
     async (updated: Profile) => {
       setBoot((prev) => {
         if (!prev) return prev;
@@ -176,9 +205,78 @@ export default function App() {
     [refreshAnalysis, routingStatus?.sampleRateHz],
   );
 
+  const persistProfileEdit = useCallback(
+    async (updated: Profile, coalesce = false) => {
+      if (activeProfile && activeProfile.id === updated.id) {
+        const now = Date.now();
+        const shouldPush = !coalesce || now - lastCoalesceTsRef.current > 350;
+        if (shouldPush) {
+          const snap = structuredClone(activeProfile);
+          setUndoStack((prev) => [...prev.slice(-59), snap]);
+          setRedoStack([]);
+        }
+        lastCoalesceTsRef.current = now;
+      }
+      await commitProfileToBackend(updated);
+    },
+    [activeProfile, commitProfileToBackend],
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (!activeProfile || undoStack.length === 0) return;
+    const prevSnap = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((r) => [...r.slice(-59), structuredClone(activeProfile)]);
+    await commitProfileToBackend(prevSnap);
+    setStatusMessage('已復原上一步設定（Ctrl+Y 可重做）');
+  }, [activeProfile, undoStack, commitProfileToBackend]);
+
+  const handleRedo = useCallback(async () => {
+    if (!activeProfile || redoStack.length === 0) return;
+    const nextSnap = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [...u.slice(-59), structuredClone(activeProfile)]);
+    await commitProfileToBackend(nextSnap);
+    setStatusMessage('已重做下一步設定');
+  }, [activeProfile, redoStack, commitProfileToBackend]);
+
+  // Global keyboard shortcuts (Ctrl+Z Undo, Ctrl+Y / Ctrl+Shift+Z Redo, M Mute, B Bypass, Esc Stop Gen)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        void handleUndo();
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key === 'y' || e.key === 'Y' || (e.shiftKey && (e.key === 'z' || e.key === 'Z')))
+      ) {
+        e.preventDefault();
+        void handleRedo();
+      } else if (!e.ctrlKey && !e.metaKey && (e.key === 'm' || e.key === 'M')) {
+        e.preventDefault();
+        void handleToggleMute();
+      } else if (!e.ctrlKey && !e.metaKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        void handleToggleBypass();
+      } else if (e.key === 'Escape' && boot?.generator.mode !== 'off') {
+        e.preventDefault();
+        if (boot) {
+          void handleGeneratorChange({ ...boot.generator, mode: 'off' });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  });
+
   const handleSwitchProfile = async (profileId: string) => {
     try {
       const res = await api.switchProfile(profileId);
+      setUndoStack([]);
+      setRedoStack([]);
       setBoot((prev) =>
         prev
           ? { ...prev, workspace: { ...prev.workspace, activeProfileId: res.activeProfileId } }
@@ -198,10 +296,12 @@ export default function App() {
   const handleCreateProfile = async (
     name: string,
     outputGroup: OutputGroup,
-    template: 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
+    template: 'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
   ) => {
     try {
       const created = await api.createProfile(name, outputGroup, template);
+      setUndoStack([]);
+      setRedoStack([]);
       setBoot((prev) =>
         prev
           ? {
@@ -268,6 +368,8 @@ export default function App() {
   const handleDeleteProfile = async (profileId: string) => {
     try {
       const nextActiveId = await api.deleteProfile(profileId);
+      setUndoStack([]);
+      setRedoStack([]);
       setBoot((prev) => {
         if (!prev) return prev;
         const remaining = prev.workspace.profiles.filter((p) => p.id !== profileId);
@@ -306,6 +408,16 @@ export default function App() {
     if (!boot) return;
     setBoot({ ...boot, workspace: { ...boot.workspace, masterGainDb: db } });
     await api.setMasterGainDb(db);
+  };
+
+  const handleResetXruns = async () => {
+    await api.resetXruns();
+    setTelemetry((prev) => ({
+      ...prev,
+      xruns: 0,
+      callbackOverruns: 0,
+      bufferUnderruns: 0,
+    }));
   };
 
   const handleToggleEngine = async () => {
@@ -363,6 +475,7 @@ export default function App() {
         onToggleEngine={() => void handleToggleEngine()}
         onOpenRoutingTab={() => setActiveTab('deviceTest')}
         onOpenProfileManager={() => setProfileModalOpen(true)}
+        onResetXruns={() => void handleResetXruns()}
       />
 
       <VolumeGuardBanner
@@ -381,9 +494,9 @@ export default function App() {
 
       {/* Main App Shell */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Streamlined Left Navigation Rail: 3 Daily Core Pages + Discreet Advanced PA Link */}
-        <nav className="w-36 shrink-0 bg-[#14171c] border-r border-[rgba(236,239,244,0.08)] p-2 flex flex-col justify-between">
-          <div className="space-y-1">
+        {/* Streamlined Left Navigation Rail: 3 Daily Pages + Compact UI Zoom + Subtle PA Entry */}
+        <nav className="w-40 shrink-0 bg-[#14171c] border-r border-[rgba(236,239,244,0.08)] p-2.5 flex flex-col justify-between">
+          <div className="space-y-1.5">
             {(
               [
                 { id: 'studio', label: '主控台', icon: Sliders },
@@ -398,7 +511,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-2 px-2.5 py-2 rounded text-xs font-medium transition-colors cursor-pointer ${
+                  className={`w-full flex items-center gap-2 px-3 py-2.5 rounded text-xs font-medium transition-colors cursor-pointer ${
                     active
                       ? 'bg-[#20242b] text-[#38bdf8] border border-[#38bdf8]/35'
                       : 'text-[#a0a8b4] hover:text-[#eceff4] hover:bg-[#171a1f] border border-transparent'
@@ -411,12 +524,35 @@ export default function App() {
             })}
           </div>
 
-          {/* Discreet tucked-away Advanced PA entry (kept out of primary daily desktop nav) */}
-          <div className="pt-2 border-t border-[rgba(236,239,244,0.06)]">
+          <div className="space-y-2 pt-2 border-t border-[rgba(236,239,244,0.06)]">
+            {/* Quick UI Zoom Selector */}
+            <div className="px-1 space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-[#737c8a]">
+                <span className="flex items-center gap-1">
+                  <Monitor className="w-3 h-3" />
+                  介面縮放
+                </span>
+                <span className="font-mono-num text-[#a0a8b4]">{Math.round(uiScale * 100)}%</span>
+              </div>
+              <select
+                aria-label="介面縮放比例"
+                value={uiScale}
+                onChange={(e) => setUiScale(Number(e.target.value))}
+                className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 text-xs font-mono-num text-[#eceff4]"
+              >
+                {UI_SCALE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Discreet tucked-away Advanced PA entry */}
             <button
               type="button"
               onClick={() => setActiveTab('pa')}
-              className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded text-[11px] transition-colors cursor-pointer ${
+              className={`w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] transition-colors cursor-pointer ${
                 activeTab === 'pa'
                   ? 'bg-[#20242b] text-[#38bdf8]'
                   : 'text-[#737c8a] hover:text-[#a0a8b4] hover:bg-[#171a1f]'
@@ -430,9 +566,9 @@ export default function App() {
         </nav>
 
         {/* Center Primary Workspace */}
-        <main className="flex-1 min-w-0 flex flex-col p-3 gap-2.5 overflow-y-auto">
+        <main className="flex-1 min-w-0 flex flex-col p-3.5 gap-3 overflow-y-auto">
           {statusMessage && (
-            <div className="px-3 py-1.5 rounded bg-[#171a1f] border border-[#38bdf8]/30 text-xs text-[#eceff4] flex items-center justify-between shrink-0">
+            <div className="px-3.5 py-2 rounded bg-[#171a1f] border border-[#38bdf8]/30 text-xs text-[#eceff4] flex items-center justify-between shrink-0">
               <span>{statusMessage}</span>
               <button
                 type="button"
@@ -451,7 +587,11 @@ export default function App() {
               telemetry={telemetry}
               routingStatus={routingStatus}
               bundledNams={bundledNams}
-              onUpdateProfile={(updated) => void persistProfileEdit(updated)}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              onUndo={() => void handleUndo()}
+              onRedo={() => void handleRedo()}
+              onUpdateProfile={(updated, coalesce) => void persistProfileEdit(updated, coalesce)}
               onStatusMessage={(msg) => setStatusMessage(msg)}
               onOpenDeviceTestTab={() => setActiveTab('deviceTest')}
             />
@@ -472,20 +612,20 @@ export default function App() {
           )}
 
           {activeTab === 'deviceTest' && (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 items-start">
-              {/* Left Card: Audio Hardware & Routing */}
-              <section className="dsp-panel rounded p-4 space-y-4 text-xs">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+              {/* Left Card: Audio Hardware, Buffer Size & System Residency */}
+              <section className="dsp-panel rounded-md p-4 space-y-4 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-sm font-semibold">1. 音訊裝置與系統常駐路由</h2>
+                    <h2 className="text-sm font-semibold">1. 音訊裝置、緩衝區與常駐路由</h2>
                     <p className="text-[#a0a8b4] mt-0.5">
-                      先設定輸入來源（虛擬音訊）與鎖定實體硬體輸出（例如 Audient EVO 4），再至右側直接發送測試訊號確認發聲。
+                      已啟用系統最高音訊優先權（Time-Critical）；若電腦 CPU 滿載時出現斷音，請調大緩衝區或選用極輕量 Feather NAM。
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => void refreshDevices()}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#20242b] border border-[rgba(236,239,244,0.12)] shrink-0 cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#20242b] border border-[rgba(236,239,244,0.12)] shrink-0 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     <span>重新掃描</span>
@@ -503,7 +643,7 @@ export default function App() {
                           inputDeviceName: e.target.value || null,
                         })
                       }
-                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-1.5"
+                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
                     >
                       <option value="">僅輸出模式（不擷取虛擬輸入，可直接用右側測試訊號）</option>
                       {inventory?.inputs.map((d) => (
@@ -525,7 +665,7 @@ export default function App() {
                           outputDeviceName: e.target.value || null,
                         })
                       }
-                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-1.5"
+                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 text-xs"
                     >
                       <option value="">系統預設輸出裝置</option>
                       {inventory?.outputs.map((d) => (
@@ -536,6 +676,42 @@ export default function App() {
                       ))}
                     </select>
                   </label>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1 block">
+                      <span className="text-[#a0a8b4]">音訊緩衝與 ASRC 穩定緩衝區</span>
+                      <select
+                        value={routingDraft.bufferFrames}
+                        onChange={(e) =>
+                          setRoutingDraft({
+                            ...routingDraft,
+                            bufferFrames: Number(e.target.value),
+                          })
+                        }
+                        className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 font-mono-num text-xs"
+                      >
+                        <option value={256}>256 frames（超低延遲 ~5.3 ms）</option>
+                        <option value={512}>512 frames（平衡推薦 ~10.7 ms）</option>
+                        <option value={1024}>1024 frames（高負載防斷音 ~21.3 ms）</option>
+                        <option value={2048}>2048 frames（CPU 滿載專用 ~42.7 ms）</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1 block">
+                      <span className="text-[#a0a8b4]">介面顯示縮放比例</span>
+                      <select
+                        value={uiScale}
+                        onChange={(e) => setUiScale(Number(e.target.value))}
+                        className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2.5 py-2 font-mono-num text-xs"
+                      >
+                        {UI_SCALE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                 </div>
 
                 <div className="space-y-2 pt-2 border-t border-[rgba(236,239,244,0.08)]">
@@ -582,7 +758,7 @@ export default function App() {
 
                   <div className="flex items-center gap-2 text-[#737c8a] pt-1">
                     <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate font-mono-num text-[10px]">
+                    <span className="truncate font-mono-num text-[11px]">
                       DAW CLAP 同步檔：{boot.activeSyncPath}
                     </span>
                   </div>
@@ -592,7 +768,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleApplyAndRestartRouting()}
-                    className="px-4 py-1.5 rounded bg-[#38bdf8] text-[#0d0f12] font-semibold hover:bg-[#2ea8d6] cursor-pointer"
+                    className="px-4 py-2 rounded bg-[#38bdf8] text-[#0d0f12] font-semibold hover:bg-[#2ea8d6] cursor-pointer"
                   >
                     {routingStatus.running ? '套用並重新啟動路由' : '套用並啟動 64-bit 路由'}
                   </button>
@@ -600,7 +776,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => void handleToggleEngine()}
-                      className="px-3 py-1.5 rounded bg-[#20242b] border border-[rgba(236,239,244,0.14)] text-[#eceff4] cursor-pointer"
+                      className="px-3 py-2 rounded bg-[#20242b] border border-[rgba(236,239,244,0.14)] text-[#eceff4] cursor-pointer"
                     >
                       停止引擎
                     </button>
@@ -608,131 +784,183 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void api.quitApp()}
-                    className="px-3 py-1.5 rounded bg-[#171a1f] border border-[#e5484d]/40 text-[#e5484d] hover:bg-[#e5484d]/15 cursor-pointer ml-auto"
+                    className="px-3 py-2 rounded bg-[#171a1f] border border-[#e5484d]/40 text-[#e5484d] hover:bg-[#e5484d]/15 cursor-pointer ml-auto"
                   >
                     完全結束 PC-DSP
                   </button>
                 </div>
               </section>
 
-              {/* Right Card: Built-in Signal Generator for Instant Output Verification */}
-              <section className="dsp-panel rounded p-4 space-y-4 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold flex items-center gap-1.5">
-                      <Waves className="w-4 h-4 text-[#38bdf8]" />
-                      <span>2. 即時測試訊號產生器</span>
-                    </h2>
-                    <p className="text-[#a0a8b4] mt-0.5">
-                      設定完左側裝置並啟動引擎後，可立刻播放粉紅噪音、正弦波或左右聲道極性測試；按{' '}
-                      <span className="dsp-keycap">Esc</span> 可緊急關閉。
-                    </p>
-                  </div>
-                  <span className="font-mono-num text-[11px] px-2 py-1 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] shrink-0">
-                    上限 {boot.generator.safetyCeilingDbfs.toFixed(1)} dBFS
-                  </span>
-                </div>
-
-                {!routingStatus.running && (
-                  <div className="px-3 py-2 rounded bg-[#eab308]/10 border border-[#eab308]/35 text-[#fde68a] text-[11px]">
-                    提示：音訊路由引擎目前尚未啟動。請先點擊左側「套用並啟動 64-bit 路由」，測試訊號才會送往輸出裝置。
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: 'off', label: '關閉訊號' },
-                      { id: 'pinkNoise', label: 'Pink Noise（粉紅）' },
-                      { id: 'whiteNoise', label: 'White Noise（白噪）' },
-                      { id: 'sineWave', label: 'Sine Wave（弦波）' },
-                      { id: 'logSweep', label: 'ESS 對數掃頻' },
-                      { id: 'polarityPulse', label: '極性測試脈衝' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => void handleGeneratorChange({ ...boot.generator, mode: m.id })}
-                      className={`py-2 px-2.5 rounded text-xs border cursor-pointer transition-colors ${
-                        boot.generator.mode === m.id
-                          ? 'bg-[#38bdf8]/15 border-[#38bdf8]/50 text-[#38bdf8] font-medium'
-                          : 'bg-[#121418] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4]'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <div className="flex justify-between">
-                      <span className="text-[#a0a8b4]">輸出電平 (dBFS)</span>
-                      <span className="font-mono-num text-[#eceff4]">
-                        {boot.generator.levelDbfs.toFixed(1)} dBFS
-                      </span>
+              {/* Right Column: Live Signal Generator + Real-Time Performance Diagnostics */}
+              <div className="space-y-4">
+                <section className="dsp-panel rounded-md p-4 space-y-4 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                        <Waves className="w-4 h-4 text-[#38bdf8]" />
+                        <span>2. 即時測試訊號產生器</span>
+                      </h2>
+                      <p className="text-[#a0a8b4] mt-0.5">
+                        設定完左側裝置並啟動引擎後，可立刻播放粉紅噪音、弦波或左右極性測試；按{' '}
+                        <span className="dsp-keycap">Esc</span> 緊急關閉。
+                      </p>
                     </div>
-                    <input
-                      type="range"
-                      min={-48}
-                      max={boot.generator.safetyCeilingDbfs}
-                      step={0.5}
-                      value={boot.generator.levelDbfs}
-                      onChange={(e) =>
-                        void handleGeneratorChange({
-                          ...boot.generator,
-                          levelDbfs: Number(e.target.value),
-                        })
-                      }
-                      className="w-full"
-                    />
-                  </label>
+                    <span className="font-mono-num text-xs px-2 py-1 rounded bg-[#0d0f12] border border-[rgba(236,239,244,0.1)] shrink-0">
+                      上限 {boot.generator.safetyCeilingDbfs.toFixed(1)} dBFS
+                    </span>
+                  </div>
 
-                  <label className="space-y-1">
-                    <span className="text-[#a0a8b4]">測試聲道</span>
-                    <select
-                      value={boot.generator.channel}
-                      onChange={(e) =>
-                        void handleGeneratorChange({
-                          ...boot.generator,
-                          channel: e.target.value as GeneratorConfig['channel'],
-                        })
-                      }
-                      className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1.5"
-                    >
-                      <option value="stereo">L + R（立體聲）</option>
-                      <option value="leftOnly">僅左聲道 (L)</option>
-                      <option value="rightOnly">僅右聲道 (R)</option>
-                    </select>
-                  </label>
+                  {!routingStatus.running && (
+                    <div className="px-3 py-2 rounded bg-[#eab308]/10 border border-[#eab308]/35 text-[#fde68a] text-xs">
+                      提示：音訊引擎尚未啟動，請先點擊左側「套用並啟動 64-bit 路由」。
+                    </div>
+                  )}
 
-                  {boot.generator.mode === 'sineWave' && (
-                    <label className="space-y-1 sm:col-span-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'off', label: '關閉訊號' },
+                        { id: 'pinkNoise', label: 'Pink Noise（粉紅）' },
+                        { id: 'whiteNoise', label: 'White Noise（白噪）' },
+                        { id: 'sineWave', label: 'Sine Wave（弦波）' },
+                        { id: 'logSweep', label: 'ESS 對數掃頻' },
+                        { id: 'polarityPulse', label: '極性測試脈衝' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => void handleGeneratorChange({ ...boot.generator, mode: m.id })}
+                        className={`py-2 px-2.5 rounded text-xs border cursor-pointer transition-colors ${
+                          boot.generator.mode === m.id
+                            ? 'bg-[#38bdf8]/15 border-[#38bdf8]/50 text-[#38bdf8] font-medium'
+                            : 'bg-[#121418] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4]'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1">
                       <div className="flex justify-between">
-                        <span className="text-[#a0a8b4]">正弦波頻率（定位箱體／桌面共振）</span>
-                        <span className="font-mono-num text-[#38bdf8]">
-                          {boot.generator.sineFreqHz.toFixed(1)} Hz
+                        <span className="text-[#a0a8b4]">輸出電平 (dBFS)</span>
+                        <span className="font-mono-num text-[#eceff4]">
+                          {boot.generator.levelDbfs.toFixed(1)} dBFS
                         </span>
                       </div>
                       <input
                         type="range"
-                        min={20}
-                        max={10000}
-                        step={1}
-                        value={boot.generator.sineFreqHz}
+                        min={-48}
+                        max={boot.generator.safetyCeilingDbfs}
+                        step={0.5}
+                        value={boot.generator.levelDbfs}
                         onChange={(e) =>
                           void handleGeneratorChange({
                             ...boot.generator,
-                            sineFreqHz: Number(e.target.value),
+                            levelDbfs: Number(e.target.value),
                           })
                         }
                         className="w-full"
                       />
                     </label>
-                  )}
-                </div>
-              </section>
+
+                    <label className="space-y-1">
+                      <span className="text-[#a0a8b4]">測試聲道</span>
+                      <select
+                        value={boot.generator.channel}
+                        onChange={(e) =>
+                          void handleGeneratorChange({
+                            ...boot.generator,
+                            channel: e.target.value as GeneratorConfig['channel'],
+                          })
+                        }
+                        className="w-full bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1.5"
+                      >
+                        <option value="stereo">L + R（立體聲）</option>
+                        <option value="leftOnly">僅左聲道 (L)</option>
+                        <option value="rightOnly">僅右聲道 (R)</option>
+                      </select>
+                    </label>
+
+                    {boot.generator.mode === 'sineWave' && (
+                      <label className="space-y-1 sm:col-span-2">
+                        <div className="flex justify-between">
+                          <span className="text-[#a0a8b4]">正弦波頻率（定位箱體／桌面共振）</span>
+                          <span className="font-mono-num text-[#38bdf8]">
+                            {boot.generator.sineFreqHz.toFixed(1)} Hz
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={20}
+                          max={10000}
+                          step={1}
+                          value={boot.generator.sineFreqHz}
+                          onChange={(e) =>
+                            void handleGeneratorChange({
+                              ...boot.generator,
+                              sineFreqHz: Number(e.target.value),
+                            })
+                          }
+                          className="w-full"
+                        />
+                      </label>
+                    )}
+                  </div>
+                </section>
+
+                {/* Live Performance & NAM Diagnostics Card */}
+                <section className="dsp-panel rounded-md p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                      <Cpu className="w-4 h-4 text-[#34c77b]" />
+                      <span>即時效能與 NAM 執行診斷</span>
+                    </h2>
+                    {telemetry.xruns > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleResetXruns()}
+                        className="px-2 py-0.5 rounded bg-[#20242b] border border-[rgba(236,239,244,0.14)] text-[#eceff4] cursor-pointer"
+                      >
+                        歸零 Xrun 計數
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 font-mono-num">
+                    <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
+                      <div className="text-[#737c8a] text-[11px]">DSP 執行緒負載</div>
+                      <div className="text-sm font-semibold text-[#eceff4] mt-0.5">
+                        {telemetry.dspCpuLoadPct.toFixed(1)}%
+                      </div>
+                    </div>
+                    <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
+                      <div className="text-[#737c8a] text-[11px]">回呼逾時 Overrun</div>
+                      <div
+                        className={`text-sm font-semibold mt-0.5 ${
+                          telemetry.callbackOverruns > 0 ? 'text-[#e5484d]' : 'text-[#34c77b]'
+                        }`}
+                      >
+                        {telemetry.callbackOverruns}
+                      </div>
+                    </div>
+                    <div className="bg-[#0d0f12] p-2.5 rounded border border-[rgba(236,239,244,0.08)]">
+                      <div className="text-[#737c8a] text-[11px]">緩衝欠載 Underrun</div>
+                      <div
+                        className={`text-sm font-semibold mt-0.5 ${
+                          telemetry.bufferUnderruns > 0 ? 'text-[#eab308]' : 'text-[#34c77b]'
+                        }`}
+                      >
+                        {telemetry.bufferUnderruns}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="bg-[#0d0f12] px-3 py-2 rounded border border-[rgba(236,239,244,0.08)] font-mono-num text-[11px] text-[#a0a8b4]">
+                    NAM 狀態：<span className="text-[#eceff4]">{telemetry.namRuntimeStatus}</span>
+                  </div>
+                </section>
+              </div>
             </div>
           )}
 
@@ -745,7 +973,7 @@ export default function App() {
           )}
         </main>
 
-        {/* Right Telemetry Meter Rack (Single Mute Button + Pixel-Aligned Master Fader) */}
+        {/* Right Telemetry Meter Rack */}
         <MeterRack
           telemetry={telemetry}
           autoHeadroomDb={analysis?.autoHeadroomDb ?? telemetry.autoHeadroomDb}
@@ -753,6 +981,7 @@ export default function App() {
           muted={boot.muted}
           onMasterGainChange={(db) => void handleMasterGainChange(db)}
           onToggleMute={() => void handleToggleMute()}
+          onResetXruns={() => void handleResetXruns()}
         />
       </div>
 

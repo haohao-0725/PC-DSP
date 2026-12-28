@@ -27,6 +27,7 @@ import {
   MeasurementChartsCanvas,
   type MeasurementChartTab,
 } from './MeasurementChartsCanvas';
+import { TargetCurveGuide } from './TargetCurveGuide';
 
 interface CalibrationWizardViewProps {
   activeProfile: Profile;
@@ -75,6 +76,7 @@ export function CalibrationWizardView({
   const [transferFn, setTransferFn] = useState<TransferFunctionResult | null>(null);
   const [verifiedScore, setVerifiedScore] = useState<{ before: number; after: number } | null>(null);
   const [showEssInfo, setShowEssInfo] = useState(false);
+  const [showTargetGuide, setShowTargetGuide] = useState(false);
 
   const buildTargetCurve = (): TargetCurve => {
     switch (targetPreset) {
@@ -273,8 +275,20 @@ export function CalibrationWizardView({
           <div className="flex items-center gap-2 text-xs">
             <button
               type="button"
+              onClick={() => setShowTargetGuide((v) => !v)}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs border cursor-pointer ${
+                showTargetGuide
+                  ? 'bg-[#38bdf8]/15 border-[#38bdf8]/45 text-[#38bdf8]'
+                  : 'bg-[#171a1f] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4]'
+              }`}
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>目標曲線差異圖說</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowEssInfo((v) => !v)}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border cursor-pointer ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs border cursor-pointer ${
                 showEssInfo
                   ? 'bg-[#38bdf8]/15 border-[#38bdf8]/45 text-[#38bdf8]'
                   : 'bg-[#171a1f] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:text-[#eceff4]'
@@ -307,6 +321,15 @@ export function CalibrationWizardView({
             )}
           </div>
         </div>
+
+        {showTargetGuide && (
+          <TargetCurveGuide
+            selectedPreset={targetPreset}
+            tiltSlope={tiltSlope}
+            onSelectPreset={(p) => setTargetPreset(p)}
+            onClose={() => setShowTargetGuide(false)}
+          />
+        )}
 
         {showEssInfo && (
           <div className="px-3 py-2 rounded bg-[#171a1f] border border-[#38bdf8]/35 text-[11px] text-[#a0a8b4] leading-relaxed shrink-0">

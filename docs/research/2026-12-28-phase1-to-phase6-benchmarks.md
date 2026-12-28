@@ -47,6 +47,14 @@ pcdsp-cli test-clap --path "target\release\PC-DSP Monitor.clap" --plugin-id com.
 pc-dsp.exe           13.14 MB
 pcdsp-cli.exe         2.93 MB
 PC-DSP Monitor.clap   1.50 MB
+
+# 6. Block-Planar SIMD WaveNet 優化前後實機 6 組社群 .nam 基準（雙聲道 512 frames @ 48 kHz，預算 10667 us）
+EL84_Tube_PowerAmp_Feather.nam    (3026 params): 4061 -> 1132.8 us (38.1% -> 10.6% RT CPU, 3.6x speedup, autoMatch +3.2 dB)
+EL84_Tube_PowerAmp_Rich_MV10.nam  (3026 params): 4076 -> 1159.1 us (38.2% -> 10.9% RT CPU, 3.5x speedup, autoMatch -0.9 dB)
+EP_Preamp_Warm_Magnetic_Lite.nam  (6554 params): 6857 -> 1852.1 us (64.3% -> 17.4% RT CPU, 3.7x speedup, autoMatch -5.7 dB)
+EP_Preamp_Thick_Bass_Lite.nam     (6554 params): 7074 -> 1916.3 us (66.3% -> 18.0% RT CPU, 3.7x speedup, autoMatch -5.8 dB)
+Fender_TwinVerb_Clean_Tube.nam   (13802 params): 11529 -> 3143.4 us (108.1% -> 29.5% RT CPU, 3.7x speedup, autoMatch +22.9 dB)
+Tone3000_Deluxe_Tube.nam         (13802 params): 13903 -> 2686.7 us (130.3% -> 25.2% RT CPU, 5.2x speedup, autoMatch -13.5 dB)
 ```
 
 ## 結論

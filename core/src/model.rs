@@ -633,6 +633,154 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Signature daily workflow preset tailored to the user's exact listening flow:
+    /// Calibration EQ -> Parallel toggleable NAM Tube stage (default OFF for videos, 1-click ON for music)
+    /// -> Toggleable Warm Bass Thickness EQ (default OFF) -> True-Peak Brickwall Limiter.
+    pub fn factory_user_daily_monitor() -> Self {
+        let graph = DspGraph {
+            nodes: vec![
+                DspNode {
+                    id: "in".into(),
+                    label: "系統輸入".into(),
+                    enabled: true,
+                    x: 28.0,
+                    y: 78.0,
+                    kind: NodeKind::Input,
+                },
+                DspNode {
+                    id: "preamp".into(),
+                    label: "Auto-Headroom 前級".into(),
+                    enabled: true,
+                    x: 215.0,
+                    y: 78.0,
+                    kind: NodeKind::Preamp {
+                        gain_db: 0.0,
+                        auto_headroom: true,
+                        mono_sum: false,
+                        balance: 0.0,
+                        polarity_l: false,
+                        polarity_r: false,
+                    },
+                },
+                DspNode {
+                    id: "cal-eq".into(),
+                    label: "喇叭聲學校正 EQ".into(),
+                    enabled: true,
+                    x: 410.0,
+                    y: 78.0,
+                    kind: NodeKind::CalibrationEq {
+                        locked: false,
+                        bands: vec![],
+                    },
+                },
+                DspNode {
+                    id: "split".into(),
+                    label: "並列分流".into(),
+                    enabled: true,
+                    x: 605.0,
+                    y: 78.0,
+                    kind: NodeKind::Splitter { gain_db: 0.0 },
+                },
+                DspNode {
+                    id: "nam".into(),
+                    label: "真空管 NAM 染色".into(),
+                    enabled: false,
+                    x: 755.0,
+                    y: 162.0,
+                    kind: NodeKind::NamModel {
+                        model_path: Some("builtin://EL84_Tube_PowerAmp_Feather.nam".into()),
+                        model_name: "EL84 真空管後級（清澈溫潤）".into(),
+                        input_drive_db: 0.0,
+                        output_trim_db: 0.0,
+                        auto_loudness_match: true,
+                        wet_dry: 1.0,
+                        oversampling: 1,
+                    },
+                },
+                DspNode {
+                    id: "mix".into(),
+                    label: "乾濕混音".into(),
+                    enabled: true,
+                    x: 955.0,
+                    y: 78.0,
+                    kind: NodeKind::Mixer {
+                        wet_dry: Some(0.28),
+                        output_gain_db: 0.0,
+                    },
+                },
+                DspNode {
+                    id: "bass-tone".into(),
+                    label: "低頻厚度補強 EQ".into(),
+                    enabled: false,
+                    x: 1110.0,
+                    y: 78.0,
+                    kind: NodeKind::ToneEq {
+                        bands: vec![
+                            PeqBand {
+                                id: "bass-shelf".into(),
+                                enabled: true,
+                                channel_mask: ChannelMask::Stereo,
+                                filter_type: FilterType::LowShelf,
+                                freq_hz: 68.0,
+                                gain_db: 3.0,
+                                q: 0.71,
+                                topology: BiquadTopology::StandardRbj,
+                            },
+                            PeqBand::peaking("bass-body", 115.0, 1.2, 1.0),
+                        ],
+                    },
+                },
+                DspNode {
+                    id: "limiter".into(),
+                    label: "True-Peak 安全限幅".into(),
+                    enabled: true,
+                    x: 1305.0,
+                    y: 78.0,
+                    kind: NodeKind::TruePeakLimiter {
+                        ceiling_dbtp: -1.0,
+                        release_ms: 80.0,
+                        lookahead_ms: 2.0,
+                    },
+                },
+                DspNode {
+                    id: "out".into(),
+                    label: "硬體輸出".into(),
+                    enabled: true,
+                    x: 1500.0,
+                    y: 78.0,
+                    kind: NodeKind::Output,
+                },
+            ],
+            edges: vec![
+                DspEdge { id: "e1".into(), from_node: "in".into(), from_port: 0, to_node: "preamp".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e2".into(), from_node: "preamp".into(), from_port: 0, to_node: "cal-eq".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e3".into(), from_node: "cal-eq".into(), from_port: 0, to_node: "split".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e4".into(), from_node: "split".into(), from_port: 0, to_node: "mix".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e5".into(), from_node: "split".into(), from_port: 0, to_node: "nam".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e6".into(), from_node: "nam".into(), from_port: 0, to_node: "mix".into(), to_port: 1, gain_db: 0.0 },
+                DspEdge { id: "e7".into(), from_node: "mix".into(), from_port: 0, to_node: "bass-tone".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e8".into(), from_node: "bass-tone".into(), from_port: 0, to_node: "limiter".into(), to_port: 0, gain_db: 0.0 },
+                DspEdge { id: "e9".into(), from_node: "limiter".into(), from_port: 0, to_node: "out".into(), to_port: 0, gain_db: 0.0 },
+            ],
+        };
+
+        Self {
+            id: "desktop-daily-monitor".into(),
+            name: "我的桌面監聽（校正 + 可切真空管 + 低頻厚度）".into(),
+            output_group: OutputGroup::Speakers,
+            topology: SpeakerTopology::Stereo20,
+            graph,
+            target_curve: TargetCurve::NearfieldTilt {
+                slope_db_per_oct: -0.5,
+            },
+            guardrails: PhysicalGuardrailConfig::default(),
+            output_trim_db: 0.0,
+            hotkey: Some("Ctrl+Alt+1".into()),
+            notes: "日常主力預設：先由聲學校正 EQ 修平喇叭，再自由一鍵開關並列真空管 NAM（看影片關、聽音樂開）與低頻厚度補強 EQ。".into(),
+            calibration_summary: None,
+        }
+    }
+
     /// Factory profile tailored for a DIY sealed coaxial nearfield monitor (e.g., CX120-8 + LT40).
     pub fn factory_diy_coaxial_monitor() -> Self {
         let graph = DspGraph {
@@ -961,6 +1109,7 @@ impl Profile {
         template: &str,
     ) -> Self {
         let mut p = match template {
+            "daily_monitor" => Self::factory_user_daily_monitor(),
             "diy_speaker" => Self::factory_diy_coaxial_monitor(),
             "headphones" => Self::factory_headphones_reference(),
             "tube_nam" => Self::factory_parallel_tube_nam(),
@@ -1052,6 +1201,7 @@ mod tests {
     #[test]
     fn factory_profiles_validate_toposort_cleanly() {
         for p in [
+            Profile::factory_user_daily_monitor(),
             Profile::factory_diy_coaxial_monitor(),
             Profile::factory_headphones_reference(),
             Profile::factory_parallel_tube_nam(),
