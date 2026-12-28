@@ -28,28 +28,28 @@ flowchart LR
 
 ---
 
-## Phase 1：純 Rust 64-bit 核心數學、DSP 引擎與 CLI 驗證（`pcdsp-core` + `pcdsp-audio` + `pcdsp-cli`）
+## Phase 1：純 Rust 64-bit 核心數學、DSP 引擎與 CLI 驗證（`pcdsp-core` + `pcdsp-audio` + `pcdsp-cli`） ✅
 
-目標：打造零失真、可 100% 離線自動化驗證的純 Rust 音訊與聲學數學核心（**先確保音訊完整性與演算法準確度，再疊加介面**）。
+詳見 [SPEC-0001](specs/SPEC-0001-core-dsp-and-acoustics.md)（`done`，`v0.1.0`）。
 
-- [ ] 建立根目錄 Cargo Workspace（`core/`、`audio/`、`apps/cli/`）
-- [ ] **`pcdsp-core` 濾波、DAG 圖與模型層（純邏輯零 IO）**：
+- [x] 建立根目錄 Cargo Workspace（`core/`、`audio/`、`apps/cli/`）
+- [x] **`pcdsp-core` 濾波、DAG 圖與模型層（純邏輯零 IO）**：
   - 64-bit (`f64`) Biquad 濾波器庫：標準 RBJ TDF-II、平滑調參 SVF、高頻無 Nyquist 壓縮之 Analog-Matched Biquad（Vicanek），含 Peaking、Low/High Shelf、LPF/HPF、All-Pass、Notch
   - **原生 Linkwitz Transform 節點**（$f_0, Q_0 \to f_p, Q_p$ 雙頻率預扭曲雙線性轉換，隨系統取樣率自動計算精確 `f64` 係數）
   - **DAG 串並列路由圖模型（`DspGraph`）**：支援串列、並列（Split / Mix）、單聲道混音與 2.0 / 2.1 / PA 多路分頻（Linkwitz-Riley LR2/LR4/LR8、Butterworth）與時間延遲（`ms` / `cm`）
   - `.pcdsp` Profile 資料模型（含輸出目標群組 `Speakers` / `Headphones` / `Line`、獨立 Calibration EQ 層、Tone EQ 層、切換音量保護參數、可解鎖物理護欄設定）
   - 麥克風 `.cal` / `.txt`（完整相容 Dayton EMM-6 `*1000Hz` 檔頭與 UMIK-1 格式）、REW PEQ `.txt` 與泛用濾波設定檔匯入／匯出器
-- [ ] **`pcdsp-core` 聲學量測與 AutoEQ 核心演算法**：
+- [x] **`pcdsp-core` 聲學量測與 AutoEQ 核心演算法**：
   - Farina Exponential Sine Sweep（ESS）產生器與逆濾波器（Inverse Filter）
   - FFT 反捲積計算脈衝響應（IR）、頻率相依視窗（FDW）、Magnitude、Wrapped/Unwrapped Phase、Minimum/Excess Phase、Group Delay
   - 1/3、1/6、1/12、1/24 倍頻程與心理聲學平滑（Psychoacoustic / Var Smoothing）
   - CSD 瀑布圖（Cumulative Spectral Decay）與諧波失真（THD / H2 / H3）提取
   - 具**軟性可解鎖安全護欄**之 **AutoEQ 求解器**（預設提供 Max Boost、LF 保護與深窄凹谷防過補償建議，並允許專家顯式解鎖上限；自動計算 Auto-Headroom 前級衰減與中頻參考響度）
-- [ ] **`pcdsp-audio` 即時 64-bit DAG DSP 引擎與測試後端**：
+- [x] **`pcdsp-audio` 即時 64-bit DAG DSP 引擎與測試後端**：
   - 無鎖即時音訊管線（Auto-Headroom → DAG 串並列節點執行器 → Lookahead True-Peak 磚牆限幅器 → **切換音量保護 Switch Volume Guard** → 等功率交叉淡變）
   - 即時訊號產生器（White Noise、Pink Noise、Sine Wave、ESS Sweep、Polarity Pulse）
   - 跨平台硬體列舉（`cpal` WASAPI / CoreAudio）與確定性 `Null` / `Offline` 測試後端
-- [ ] **`pcdsp-cli` 診斷與回歸測試工具**：
+- [x] **`pcdsp-cli` 診斷與回歸測試工具**：
   - 裝置列舉、以合成共振系統模擬「DIY 密封箱體 + 桌面反射」並驗證 AutoEQ 校正後誤差收斂與零削波
 
 **Phase 1 驗收標準**：以合成測試波形與模擬共振房間系統執行離線閉環測試，證明 `f64` 管線零削波、切換零階躍爆音，且 AutoEQ 能於安全增益範圍內將 ±8 dB 異常頻響收斂至 ±1.5 dB 內。
