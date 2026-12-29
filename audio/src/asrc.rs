@@ -13,6 +13,7 @@ pub struct AdaptiveAsrcStereo {
     kp: f64,
     ki: f64,
     integral: f64,
+    smoothed_rel_adj: f64,
     /// Pre-allocated circular input history buffer for 32-tap sinc interpolation.
     ring_l: Vec<f64>,
     ring_r: Vec<f64>,
@@ -35,10 +36,11 @@ impl AdaptiveAsrcStereo {
         let out_sr = output_sr_hz.max(1.0);
         let nominal = input_sr_hz / out_sr;
 
-        // Critically-damped continuous-time PI design (natural bandwidth wn = 0.8 rad/s, zeta = 1.0):
+        // Critically-damped continuous-time PI design (natural bandwidth wn = 0.35 rad/s, zeta = 1.0):
         //   d(fill)/dt = f_in - f_out * (1 + u)  =>  kp = 2*zeta*wn / f_out,  ki = wn^2 / f_out
-        // Low proportional gain minimizes discrete packet-arrival jitter while integral locks exact ppm.
-        let wn = 0.8_f64;
+        // Narrow bandwidth + tight ±500 ppm clamp + 500 ppm/s slew limit completely eliminates
+        // audible pitch-bend ("chirp") on OS/CPU scheduling bursts while still locking real quartz drift.
+        let wn = 0.35_f64;
         let zeta = 1.0_f64;
         let kp = (2.0 * zeta * wn) / out_sr;
         let ki = (wn * wn) / out_sr;
@@ -51,6 +53,7 @@ impl AdaptiveAsrcStereo {
             kp,
             ki,
             integral: 0.0,
+            smoothed_rel_adj: 0.0,
             ring_l: vec![0.0; capacity],
             ring_r: vec![0.0; capacity],
             capacity,
@@ -92,20 +95,27 @@ impl AdaptiveAsrcStereo {
         let n = out_l.len().min(out_r.len());
         let mask = self.capacity - 1;
 
-        // Update continuous-time PI clock-drift controller with anti-windup using continuous fractional fill
+        // Update continuous-time PI clock-drift controller with anti-windup and slew limiting.
+        // Clamp to ±500 ppm (< 0.86 cents, pitch-imperceptible) and slew <= 500 ppm/s so transient
+        // CPU/callback jitter (e.g., switching NAM models or adding nodes) can NEVER produce a pitch chirp!
+        const MAX_REL_ADJ: f64 = 0.0005; // ±500 ppm
+        const MAX_SLEW_PER_SEC: f64 = 0.0005; // 500 ppm/s
         let dt_s = n as f64 / self.output_sr_hz;
         let continuous_fill = self.available as f64 - self.frac_phase;
         let predicted_post_fill = continuous_fill - n as f64 * self.nominal_ratio;
         let error = predicted_post_fill - self.target_fill_frames;
         let raw_adj = self.kp * error + self.ki * self.integral;
-        let rel_adj = raw_adj.clamp(-0.005, 0.005);
+        let target_adj = raw_adj.clamp(-MAX_REL_ADJ, MAX_REL_ADJ);
         // Conditional integration (anti-windup): only integrate when unsaturated or unwinding
-        if (raw_adj - rel_adj).abs() < 1e-12 || (error * raw_adj < 0.0) {
-            let max_int = 0.005 / self.ki.max(1e-12);
+        if (raw_adj - target_adj).abs() < 1e-12 || (error * raw_adj < 0.0) {
+            let max_int = MAX_REL_ADJ / self.ki.max(1e-12);
             self.integral = (self.integral + error * dt_s).clamp(-max_int, max_int);
         }
-        self.current_ratio = self.nominal_ratio * (1.0 + rel_adj);
-        self.drift_ppm = rel_adj * 1_000_000.0;
+        let max_step = MAX_SLEW_PER_SEC * dt_s;
+        let diff = target_adj - self.smoothed_rel_adj;
+        self.smoothed_rel_adj += diff.clamp(-max_step, max_step);
+        self.current_ratio = self.nominal_ratio * (1.0 + self.smoothed_rel_adj);
+        self.drift_ppm = self.smoothed_rel_adj * 1_000_000.0;
 
         let min_needed = self.half_taps * 2 + 2;
         let mut block_underrun = false;
@@ -264,5 +274,43 @@ mod tests {
         assert_eq!(asrc.xruns(), 1);
         assert_eq!(out_l[255], 0.0);
         assert_eq!(out_r[255], 0.0);
+    }
+
+    #[test]
+    fn asrc_suppresses_pitch_chirp_under_sudden_jitter_burst() {
+        let mut asrc = AdaptiveAsrcStereo::new(48_000.0, 48_000.0, 1024);
+        let pre = vec![0.0_f64; 1024];
+        asrc.push_input(&pre, &pre);
+
+        // Simulate a sudden +1024-frame (21.3 ms) scheduling jitter burst
+        let burst = vec![0.1_f64; 1024];
+        asrc.push_input(&burst, &burst);
+
+        let mut out_l = vec![0.0_f64; 256];
+        let mut out_r = vec![0.0_f64; 256];
+        let mut max_abs_ppm = 0.0_f64;
+        let mut prev_ppm = 0.0_f64;
+        let mut max_step_ppm = 0.0_f64;
+
+        for _ in 0..40 {
+            asrc.pull_output(&mut out_l, &mut out_r);
+            let ppm = asrc.drift_ppm();
+            max_abs_ppm = max_abs_ppm.max(ppm.abs());
+            max_step_ppm = max_step_ppm.max((ppm - prev_ppm).abs());
+            prev_ppm = ppm;
+            let feed = vec![0.1_f64; 256];
+            asrc.push_input(&feed, &feed);
+        }
+
+        // Pitch deviation must stay strictly <= 500 ppm (< 0.86 cents, imperceptible)
+        // and block-to-block slew <= 5 ppm (no audible "chirp"!)
+        assert!(
+            max_abs_ppm <= 500.1,
+            "ASRC pitch shift too large under jitter: {max_abs_ppm:.1} ppm"
+        );
+        assert!(
+            max_step_ppm <= 5.0,
+            "ASRC pitch slew too abrupt under jitter: {max_step_ppm:.2} ppm/block"
+        );
     }
 }

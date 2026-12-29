@@ -121,6 +121,7 @@ pub fn run() {
             commands::switch_profile,
             commands::release_volume_guard,
             commands::keep_volume_guard_as_trim,
+            commands::update_profile_live,
             commands::save_profile,
             commands::create_profile,
             commands::rename_profile,

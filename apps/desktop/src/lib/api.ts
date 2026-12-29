@@ -37,6 +37,7 @@ export const api = {
     invoke<ProfileSwitchResponse>('switch_profile', { profileId }),
   releaseVolumeGuard: () => invoke<void>('release_volume_guard'),
   keepVolumeGuardAsTrim: () => invoke<Profile>('keep_volume_guard_as_trim'),
+  updateProfileLive: (profile: Profile) => invoke<void>('update_profile_live', { profile }),
   saveProfile: (profile: Profile) => invoke<Profile>('save_profile', { profile }),
   createProfile: (
     name: string,
@@ -63,7 +64,8 @@ export const api = {
       'load_mic_calibration',
       { filePath },
     ),
-  setMasterGainDb: (gainDb: number) => invoke<void>('set_master_gain_db', { gainDb }),
+  setMasterGainDb: (gainDb: number, persist = true) =>
+    invoke<void>('set_master_gain_db', { gainDb, persist }),
   setMuted: (muted: boolean) => invoke<void>('set_muted', { muted }),
   setGlobalBypass: (bypass: boolean) =>
     invoke<SwitchGuardDecision>('set_global_bypass', { bypass }),

@@ -2,6 +2,18 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
+## [Unreleased]
+
+### Added
+- **即時電平表升級為專業多段漸層刻度表頭（`MeterRack`）**：於 `In L/R` 與 `Out L/R` 之間加入像素級對齊之 `0 / -6 / -12 / -18 / -24 / -36 / -48 / -60 dBFS` 中央刻度尺、1.1 秒峰值保持（Peak Hold）標線、即時輸入／輸出峰值數字讀數，以及綠→黃→橘→紅頂帽漸層顯示（不再因單一峰值整根變紅／變黃），並附帶簡明 dBFS 判讀提示。
+
+### Changed
+- **旋鈕與 EQ 拖曳改為零延遲就地熱更新（In-Place `LiveGraphPatch`）**：新增 `LiveGraphPatch` 與 64-bit 凸穩定二階係數 5 ms 平滑斜坡插值，拖曳 EQ 頻點／新增 EQ 頻段、調整前級、Linkwitz Transform、壓縮器、限幅器 Ceiling/Release、延遲、分頻點、混音乾濕比與 NAM 推力／修剪／乾濕比時，直接就地更新執行中的 DSP 圖（零重編譯、零重載 `.nam`、零清空限幅器緩衝、零磁碟寫入），並將前端由 70 ms 純尾端防抖升級為 16 ms 領先＋尾端節流（`update_profile_live` 非同步命令 + 350 ms 延後存檔，主音量推桿亦同），徹底消除邊聽邊調「慢半拍」的延遲感。
+- **全面消除切換 NAM 模型或大動作切換時的「揪」聲（音高抖動／DC 突波／預捲對齊）**：
+  - 將 64-bit ASRC 的 PI 控制頻寬收斂至 `wn = 0.35 rad/s`、相對取樣率補償限幅從 `±5,000 ppm`（8.6 音分）緊縮至人耳無感之 `±500 ppm`（`< 0.86` 音分）並加入 `500 ppm/s` 斜率限制，杜絕切換或 CPU 波動瞬間產生音高彎曲「揪」音。
+  - 於非即時執行緒載入 `.nam` 時先以靜音預熱 WaveNet／LSTM 因果捲積狀態並將穩態偏壓預載至 DC Blocker，徹底消除載入瞬間直流突波；並修正 DC Blocker 靜音截斷誤清 `dc_x` 之問題。
+  - `DualSlotDspEngine` 雙槽交叉淡變新增 Live Pre-Roll（預捲 96–256 samples），先以即時音樂填滿新圖的限幅器前瞻延遲線與 NAM 緩衝後再啟動 25 ms 等功率淡入淡出，確保大動作切換零凹陷、零斷續；同時將 `switch_profile`、`save_profile`、`update_profile_live` 全面非同步化（`spawn_blocking`）。
+
 ## [1.1.5] - 2026-12-29
 
 ### Fixed

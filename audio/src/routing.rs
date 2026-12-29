@@ -18,7 +18,7 @@ const MAX_TELEMETRY_NODES: usize = 32;
 use crate::{
     asrc::AdaptiveAsrcStereo,
     devices::{host_display_name, is_likely_virtual_device},
-    dsp::{CompiledDspGraph, DualSlotDspEngine},
+    dsp::{build_live_graph_patch, CompiledDspGraph, DualSlotDspEngine, LiveGraphPatch},
     generator::{GeneratorConfig, SignalGenerator},
     meter::{NodeTelemetry, TelemetryMeter, TelemetrySnapshot},
     AudioError,
@@ -168,9 +168,17 @@ struct TelemetryFrame {
     buffer_underruns: u64,
 }
 
-/// Strictly zero-allocation RT engine commands carrying ONLY pre-computed `Copy` floats and
-/// pre-compiled `CompiledDspGraph`s (all `ProfileLevelInfo` / FIR FFT / String work stays off-thread!).
+/// Heap-owned objects retired from the RT audio callback and dropped on the background GC thread.
+#[allow(dead_code)]
+enum RetiredGarbage {
+    Graph(Box<CompiledDspGraph>),
+    Patch(Box<LiveGraphPatch>),
+}
+
+/// Strictly zero-allocation RT engine commands carrying ONLY pre-computed `Copy` floats,
+/// pre-computed `LiveGraphPatch`es, and pre-compiled `CompiledDspGraph`s.
 enum EngineCommand {
+    ApplyLivePatch(Box<LiveGraphPatch>),
     SwapProfile {
         compiled: Box<CompiledDspGraph>,
         output_trim_linear: f64,
@@ -206,6 +214,8 @@ pub struct LiveRoutingEngine {
     telemetry_latest: Arc<Mutex<TelemetrySnapshot>>,
     status: Arc<Mutex<RoutingStatus>>,
     current_config: RoutingConfig,
+    /// Control-thread tracked active profile snapshot (enables instant in-place live hot-patching!).
+    active_profile_snapshot: Option<Profile>,
     /// Control-thread tracked reference loudness of the active profile (avoids FFT/alloc on RT thread!).
     active_level_info: Option<ProfileLevelInfo>,
     /// Fallback offline/virtual-clock state when no live hardware stream is started yet.
@@ -230,6 +240,7 @@ impl LiveRoutingEngine {
             telemetry_latest: Arc::new(Mutex::new(TelemetrySnapshot::default())),
             status: Arc::new(Mutex::new(RoutingStatus::default())),
             current_config: RoutingConfig::default(),
+            active_profile_snapshot: None,
             active_level_info: None,
             cached_master_db: 0.0,
             cached_muted: false,
@@ -278,6 +289,7 @@ impl LiveRoutingEngine {
     /// Stop active audio streams and clean up worker threads cleanly.
     pub fn stop(&mut self) {
         self.cmd_tx = None;
+        self.active_profile_snapshot = None;
         if let Some(mut streams) = self.active_streams.take() {
             streams.stop_flag.store(true, Ordering::SeqCst);
             if let Some(jh) = streams.host_thread.take() {
@@ -327,7 +339,7 @@ impl LiveRoutingEngine {
         let (mut tel_prod, mut tel_cons) = tel_rb.split();
 
         // Bounded lock-free GC ring buffer so the RT audio thread NEVER allocates or calls Drop!
-        let gc_rb = HeapRb::<Box<CompiledDspGraph>>::new(64);
+        let gc_rb = HeapRb::<RetiredGarbage>::new(256);
         let (mut gc_prod, mut gc_cons) = gc_rb.split();
 
         let gc_stop = Arc::clone(&stop_flag);
@@ -618,6 +630,10 @@ impl LiveRoutingEngine {
 
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
+                            EngineCommand::ApplyLivePatch(patch) => {
+                                engine.apply_live_patch_rt(&patch);
+                                let _ = gc_prod.try_push(RetiredGarbage::Patch(patch));
+                            }
                             EngineCommand::SwapProfile {
                                 compiled,
                                 output_trim_linear,
@@ -631,7 +647,7 @@ impl LiveRoutingEngine {
                                     release_ramp_ms,
                                 );
                                 if let Some(old_graph) = displaced {
-                                    let _ = gc_prod.try_push(old_graph);
+                                    let _ = gc_prod.try_push(RetiredGarbage::Graph(old_graph));
                                 }
                             }
                             EngineCommand::SwapProfileAndReleaseGuard {
@@ -643,7 +659,7 @@ impl LiveRoutingEngine {
                                     output_trim_linear,
                                 );
                                 if let Some(old_graph) = displaced {
-                                    let _ = gc_prod.try_push(old_graph);
+                                    let _ = gc_prod.try_push(RetiredGarbage::Graph(old_graph));
                                 }
                             }
                             EngineCommand::ReleaseVolumeGuard => engine.release_volume_guard(),
@@ -723,7 +739,7 @@ impl LiveRoutingEngine {
                             &mut cb_out_r[..frames],
                         );
                         if let Some(finished) = engine.take_finished_fading_out() {
-                            let _ = gc_prod.try_push(finished);
+                            let _ = gc_prod.try_push(RetiredGarbage::Graph(finished));
                         }
                         engine.write_node_peaks_atomic(&host_node_peaks);
 
@@ -1035,6 +1051,7 @@ impl LiveRoutingEngine {
         if let Ok(mut g) = self.status.lock() {
             *g = new_status.clone();
         }
+        self.active_profile_snapshot = Some(profile.clone());
         self.active_level_info = Some(ProfileLevelInfo::from_profile(profile, out_sr as f64));
 
         self.cmd_tx = Some(cmd_tx);
@@ -1046,6 +1063,62 @@ impl LiveRoutingEngine {
         });
 
         Ok(new_status)
+    }
+
+    /// Returns true if the live DSP engine already reflects this exact profile (ignoring canvas `(x, y)` coords).
+    pub fn matches_active_profile(&self, profile: &Profile) -> bool {
+        let Some(cur) = &self.active_profile_snapshot else {
+            return false;
+        };
+        if cur.id != profile.id
+            || cur.output_group != profile.output_group
+            || cur.guardrails != profile.guardrails
+            || (cur.output_trim_db - profile.output_trim_db).abs() > 1e-12
+            || cur.graph.edges != profile.graph.edges
+            || cur.graph.nodes.len() != profile.graph.nodes.len()
+        {
+            return false;
+        }
+        cur.graph
+            .nodes
+            .iter()
+            .zip(profile.graph.nodes.iter())
+            .all(|(a, b)| a.id == b.id && a.enabled == b.enabled && a.kind == b.kind)
+    }
+
+    /// Ultra-low-latency live parameter update (used while dragging EQ points & studio knobs).
+    ///
+    /// Attempts an in-place zero-recompile `LiveGraphPatch` first (~0.1 ms, preserves NAM/Limiter/EQ states,
+    /// zero crossfade, zero CPU spike!). Falls back transparently to full off-thread compile + pre-rolled
+    /// crossfade if a structural change occurred (e.g. switching NAM file or toggling a node).
+    /// Returns `Ok(true)` when patched in-place, `Ok(false)` when a full graph swap was performed.
+    pub fn live_update_profile(&mut self, new_profile: &Profile) -> Result<bool, AudioError> {
+        if self.cmd_tx.is_none() {
+            new_profile.graph.validate_and_toposort()?;
+            self.active_profile_snapshot = Some(new_profile.clone());
+            return Ok(true);
+        }
+        if self.matches_active_profile(new_profile) {
+            return Ok(true);
+        }
+        let sr = self.status().sample_rate_hz.max(44_100) as f64;
+        if let Some(prev) = &self.active_profile_snapshot {
+            if let Some(patch) = build_live_graph_patch(prev, new_profile, sr) {
+                self.active_profile_snapshot = Some(new_profile.clone());
+                self.active_level_info = Some(ProfileLevelInfo::from_profile(new_profile, sr));
+                if let Some(tx) = &self.cmd_tx {
+                    let _ = tx.send(EngineCommand::ApplyLivePatch(Box::new(patch)));
+                }
+                return Ok(true);
+            }
+        }
+        // Structural change (e.g. NAM model switch, node enable toggle, edge change): full swap
+        let prev = self
+            .active_profile_snapshot
+            .clone()
+            .unwrap_or_else(|| new_profile.clone());
+        let _ = self.swap_profile(&prev, new_profile)?;
+        Ok(false)
     }
 
     /// Hot-swap active profile with zero-click crossfade and Switch Volume Guard!
@@ -1099,6 +1172,7 @@ impl LiveRoutingEngine {
         } else {
             0.0
         };
+        self.active_profile_snapshot = Some(new_profile.clone());
         self.active_level_info = Some(to_info);
         self.last_guard_decision = Some(decision.clone());
 
@@ -1130,6 +1204,7 @@ impl LiveRoutingEngine {
                 .map(|(id, _, en)| (id, en))
                 .collect();
         }
+        self.active_profile_snapshot = Some(new_profile.clone());
         self.active_level_info = Some(ProfileLevelInfo::from_profile(new_profile, sr));
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(EngineCommand::SwapProfileAndReleaseGuard {
