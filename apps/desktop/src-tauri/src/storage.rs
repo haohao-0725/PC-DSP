@@ -149,9 +149,18 @@ pub fn normalize_splitter_ports(profile: &mut Profile) -> bool {
 pub fn load_workspace() -> PersistedWorkspace {
     let path = workspace_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut ws) = serde_json::from_str::<PersistedWorkspace>(&raw) {
-            if ws.schema_version >= WORKSPACE_SCHEMA_VERSION && !ws.profiles.is_empty() {
+        match serde_json::from_str::<PersistedWorkspace>(&raw) {
+            Ok(mut ws) if !ws.profiles.is_empty() => {
                 let mut migrated = false;
+                // Non-destructive upgrade from older schema versions: preserve ALL user profiles & calibrations!
+                if ws.schema_version < WORKSPACE_SCHEMA_VERSION {
+                    ws.schema_version = WORKSPACE_SCHEMA_VERSION;
+                    migrated = true;
+                }
+                if !ws.profiles.iter().any(|p| p.id == ws.active_profile_id) {
+                    ws.active_profile_id = ws.profiles[0].id.clone();
+                    migrated = true;
+                }
                 for p in &mut ws.profiles {
                     if normalize_splitter_ports(p) {
                         migrated = true;
@@ -161,6 +170,15 @@ pub fn load_workspace() -> PersistedWorkspace {
                     let _ = save_workspace(&ws);
                 }
                 return ws;
+            }
+            _ => {
+                // Never silently destroy a corrupted/unreadable workspace file — back it up first!
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = app_data_dir().join(format!("workspace.json.bak.{ts}"));
+                let _ = fs::copy(&path, &backup);
             }
         }
     }

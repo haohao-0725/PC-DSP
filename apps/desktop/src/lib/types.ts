@@ -336,6 +336,16 @@ export interface ProfileSwitchResponse {
   routingStatus: RoutingStatus;
 }
 
+export interface ProfileMutationResponse {
+  profile: Profile;
+  guardDecision: SwitchGuardDecision;
+}
+
+export interface DeleteProfileResponse {
+  activeProfileId: string;
+  guardDecision: SwitchGuardDecision | null;
+}
+
 export interface ProfileCurveAnalysis {
   freqsHz: number[];
   magLDb: number[];

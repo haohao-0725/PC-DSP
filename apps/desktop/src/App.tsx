@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
@@ -76,6 +77,8 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
 
 export default function App() {
   const [boot, setBoot] = useState<BootstrapPayload | null>(null);
+  const bootRef = useRef<BootstrapPayload | null>(null);
+  bootRef.current = boot;
   const [inventory, setInventory] = useState<AudioInventory | null>(null);
   const [bundledNams, setBundledNams] = useState<BundledNamModel[]>([]);
   const [routingStatus, setRoutingStatus] = useState<RoutingStatus | null>(null);
@@ -100,6 +103,10 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<Profile[]>([]);
   const [redoStack, setRedoStack] = useState<Profile[]>([]);
   const lastCoalesceTsRef = useRef<number>(0);
+  const analysisSeqRef = useRef<number>(0);
+  const saveTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<{ updated: Profile; rollback: Profile | null } | null>(null);
+  const masterGainTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.style.fontSize = `${(16 * uiScale).toFixed(2)}px`;
@@ -154,9 +161,12 @@ export default function App() {
   }, [boot]);
 
   const refreshAnalysis = useCallback(async (profile: Profile, sr?: number) => {
+    const seq = ++analysisSeqRef.current;
     try {
       const res = await api.evalProfileAnalysis(profile, sr);
-      setAnalysis(res);
+      if (seq === analysisSeqRef.current) {
+        setAnalysis(res);
+      }
     } catch {
       // keep previous curve on transient error
     }
@@ -218,22 +228,85 @@ export default function App() {
     })();
   }, [refreshAnalysis, refreshDevices]);
 
-  // Poll live telemetry at 25 Hz
+  // Listen for system tray Bypass toggle events so UI & Switch Volume Guard stay 100% synced
   useEffect(() => {
-    const timer = window.setInterval(async () => {
+    let unlisten: (() => void) | null = null;
+    void listen<{ bypass: boolean; guardDecision?: SwitchGuardDecision }>(
+      'global-bypass-changed',
+      (event) => {
+        const { bypass, guardDecision: dec } = event.payload;
+        setBoot((prev) => (prev ? { ...prev, globalBypass: bypass } : prev));
+        if (dec?.triggered) {
+          setGuardDecision(dec);
+        } else if (!bypass) {
+          setGuardDecision(null);
+        }
+      },
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Poll live telemetry sequentially at ~25 Hz (prevents IPC queue pileup during heavy tasks)
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
+    const poll = async () => {
       try {
         const [t, st] = await Promise.all([api.getTelemetry(), api.getRoutingStatus()]);
-        setTelemetry(t);
-        setRoutingStatus(st);
+        if (!cancelled) {
+          setTelemetry(t);
+          setRoutingStatus(st);
+        }
       } catch {
         // ignore transient poll errors
       }
-    }, 40);
-    return () => window.clearInterval(timer);
+      if (!cancelled) {
+        timerId = window.setTimeout(() => void poll(), 40);
+      }
+    };
+    timerId = window.setTimeout(() => void poll(), 40);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, []);
 
+  const flushProfileSave = useCallback(
+    async (updated: Profile, rollback: Profile | null) => {
+      try {
+        await api.saveProfile(updated);
+      } catch (err) {
+        setStatusMessage(`儲存設定檔失敗（已還原）：${String(err)}`);
+        if (rollback) {
+          setBoot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  workspace: {
+                    ...prev.workspace,
+                    profiles: prev.workspace.profiles.map((p) =>
+                      p.id === rollback.id ? rollback : p,
+                    ),
+                  },
+                }
+              : prev,
+          );
+          await refreshAnalysis(rollback, routingStatus?.sampleRateHz);
+        }
+      }
+    },
+    [refreshAnalysis, routingStatus?.sampleRateHz],
+  );
+
   const commitProfileToBackend = useCallback(
-    async (updated: Profile) => {
+    async (updated: Profile, debounceSave = false) => {
+      // Read synchronous pre-update snapshot from ref (React 19 batches setState updaters asynchronously!)
+      const rollbackSnap =
+        bootRef.current?.workspace.profiles.find((p) => p.id === updated.id) ?? null;
       setBoot((prev) => {
         if (!prev) return prev;
         return {
@@ -244,14 +317,31 @@ export default function App() {
           },
         };
       });
-      await refreshAnalysis(updated, routingStatus?.sampleRateHz);
-      try {
-        await api.saveProfile(updated);
-      } catch (err) {
-        setStatusMessage(`儲存設定檔失敗：${String(err)}`);
+      void refreshAnalysis(updated, routingStatus?.sampleRateHz);
+
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (debounceSave) {
+        // Preserve earliest pre-drag rollback snapshot across rapid coalesced edits
+        const priorRollback = pendingSaveRef.current?.rollback ?? rollbackSnap;
+        pendingSaveRef.current = { updated, rollback: priorRollback };
+        saveTimerRef.current = window.setTimeout(() => {
+          const job = pendingSaveRef.current;
+          pendingSaveRef.current = null;
+          saveTimerRef.current = null;
+          if (job) {
+            void flushProfileSave(job.updated, job.rollback);
+          }
+        }, 70);
+      } else {
+        const priorRollback = pendingSaveRef.current?.rollback ?? rollbackSnap;
+        pendingSaveRef.current = null;
+        await flushProfileSave(updated, priorRollback);
       }
     },
-    [refreshAnalysis, routingStatus?.sampleRateHz],
+    [flushProfileSave, refreshAnalysis, routingStatus?.sampleRateHz],
   );
 
   const persistProfileEdit = useCallback(
@@ -266,7 +356,7 @@ export default function App() {
         }
         lastCoalesceTsRef.current = now;
       }
-      await commitProfileToBackend(updated);
+      await commitProfileToBackend(updated, coalesce);
     },
     [activeProfile, commitProfileToBackend],
   );
@@ -276,7 +366,7 @@ export default function App() {
     const prevSnap = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((r) => [...r.slice(-59), structuredClone(activeProfile)]);
-    await commitProfileToBackend(prevSnap);
+    await commitProfileToBackend(prevSnap, false);
     setStatusMessage('已復原上一步設定（Ctrl+Y 可重做）');
   }, [activeProfile, undoStack, commitProfileToBackend]);
 
@@ -285,11 +375,20 @@ export default function App() {
     const nextSnap = redoStack[redoStack.length - 1];
     setRedoStack((r) => r.slice(0, -1));
     setUndoStack((u) => [...u.slice(-59), structuredClone(activeProfile)]);
-    await commitProfileToBackend(nextSnap);
+    await commitProfileToBackend(nextSnap, false);
     setStatusMessage('已重做下一步設定');
   }, [activeProfile, redoStack, commitProfileToBackend]);
 
-  // Global keyboard shortcuts (Ctrl+Z Undo, Ctrl+Y / Ctrl+Shift+Z Redo, M Mute, B Bypass, Esc Stop Gen)
+  // Stable keydown handler ref so window listener binds ONCE instead of 25x/sec on telemetry renders
+  const keyActionsRef = useRef({
+    undo: () => {},
+    redo: () => {},
+    toggleMute: () => {},
+    toggleBypass: () => {},
+    stopGen: () => {},
+    genActive: false,
+  });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -297,29 +396,27 @@ export default function App() {
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault();
-        void handleUndo();
+        keyActionsRef.current.undo();
       } else if (
         (e.ctrlKey || e.metaKey) &&
         (e.key === 'y' || e.key === 'Y' || (e.shiftKey && (e.key === 'z' || e.key === 'Z')))
       ) {
         e.preventDefault();
-        void handleRedo();
+        keyActionsRef.current.redo();
       } else if (!e.ctrlKey && !e.metaKey && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
-        void handleToggleMute();
+        keyActionsRef.current.toggleMute();
       } else if (!e.ctrlKey && !e.metaKey && (e.key === 'b' || e.key === 'B')) {
         e.preventDefault();
-        void handleToggleBypass();
-      } else if (e.key === 'Escape' && boot?.generator.mode !== 'off') {
+        keyActionsRef.current.toggleBypass();
+      } else if (e.key === 'Escape' && keyActionsRef.current.genActive) {
         e.preventDefault();
-        if (boot) {
-          void handleGeneratorChange({ ...boot.generator, mode: 'off' });
-        }
+        keyActionsRef.current.stopGen();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  });
+  }, []);
 
   const handleSwitchProfile = async (profileId: string) => {
     try {
@@ -348,9 +445,11 @@ export default function App() {
     template: 'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
   ) => {
     try {
-      const created = await api.createProfile(name, outputGroup, template);
+      const res = await api.createProfile(name, outputGroup, template);
+      const created = res.profile;
       setUndoStack([]);
       setRedoStack([]);
+      setGuardDecision(res.guardDecision.triggered ? res.guardDecision : null);
       setBoot((prev) =>
         prev
           ? {
@@ -416,9 +515,17 @@ export default function App() {
 
   const handleDeleteProfile = async (profileId: string) => {
     try {
-      const nextActiveId = await api.deleteProfile(profileId);
+      const res = await api.deleteProfile(profileId);
+      const nextActiveId = res.activeProfileId;
       setUndoStack([]);
       setRedoStack([]);
+      if (res.guardDecision) {
+        setGuardDecision(res.guardDecision.triggered ? res.guardDecision : null);
+      }
+      // Compute fallback synchronously before React 19 async state updater runs!
+      const fallback = bootRef.current?.workspace.profiles.find(
+        (p) => p.id === nextActiveId && p.id !== profileId,
+      );
       setBoot((prev) => {
         if (!prev) return prev;
         const remaining = prev.workspace.profiles.filter((p) => p.id !== profileId);
@@ -431,7 +538,6 @@ export default function App() {
           },
         };
       });
-      const fallback = boot?.workspace.profiles.find((p) => p.id === nextActiveId);
       if (fallback) await refreshAnalysis(fallback, routingStatus?.sampleRateHz);
       setStatusMessage('已刪除指定預設');
     } catch (err) {
@@ -442,21 +548,33 @@ export default function App() {
   const handleToggleBypass = async () => {
     if (!boot) return;
     const next = !boot.globalBypass;
-    await api.setGlobalBypass(next);
-    setBoot({ ...boot, globalBypass: next });
+    const dec = await api.setGlobalBypass(next);
+    setBoot((prev) => (prev ? { ...prev, globalBypass: next } : prev));
+    if (dec.triggered) {
+      setGuardDecision(dec);
+    } else if (!next) {
+      setGuardDecision(null);
+    }
   };
 
   const handleToggleMute = async () => {
     if (!boot) return;
     const next = !boot.muted;
     await api.setMuted(next);
-    setBoot({ ...boot, muted: next });
+    setBoot((prev) => (prev ? { ...prev, muted: next } : prev));
   };
 
-  const handleMasterGainChange = async (db: number) => {
-    if (!boot) return;
-    setBoot({ ...boot, workspace: { ...boot.workspace, masterGainDb: db } });
-    await api.setMasterGainDb(db);
+  const handleMasterGainChange = (db: number) => {
+    setBoot((prev) =>
+      prev ? { ...prev, workspace: { ...prev.workspace, masterGainDb: db } } : prev,
+    );
+    if (masterGainTimerRef.current !== null) {
+      window.clearTimeout(masterGainTimerRef.current);
+    }
+    masterGainTimerRef.current = window.setTimeout(() => {
+      masterGainTimerRef.current = null;
+      void api.setMasterGainDb(db);
+    }, 35);
   };
 
   const handleResetXruns = async () => {
@@ -509,9 +627,11 @@ export default function App() {
     });
     if (typeof picked !== 'string') return;
     try {
-      const imported = await api.importProfilePcdsp(picked);
+      const res = await api.importProfilePcdsp(picked);
+      const imported = res.profile;
       setUndoStack([]);
       setRedoStack([]);
+      setGuardDecision(res.guardDecision.triggered ? res.guardDecision : null);
       setBoot((prev) =>
         prev
           ? {
@@ -543,9 +663,19 @@ export default function App() {
   };
 
   const handleGeneratorChange = async (cfg: GeneratorConfig) => {
-    if (!boot) return;
-    setBoot({ ...boot, generator: cfg });
+    setBoot((prev) => (prev ? { ...prev, generator: cfg } : prev));
     await api.updateGenerator(cfg);
+  };
+
+  keyActionsRef.current = {
+    undo: () => void handleUndo(),
+    redo: () => void handleRedo(),
+    toggleMute: () => void handleToggleMute(),
+    toggleBypass: () => void handleToggleBypass(),
+    stopGen: () => {
+      if (boot) void handleGeneratorChange({ ...boot.generator, mode: 'off' });
+    },
+    genActive: boot?.generator.mode !== 'off',
   };
 
   if (!boot || !activeProfile || !routingStatus || !routingDraft) {
@@ -582,10 +712,27 @@ export default function App() {
           setGuardDecision(null);
         }}
         onKeepAsTrim={async () => {
-          const updated = await api.keepVolumeGuardAsTrim();
-          setGuardDecision(null);
-          await persistProfileEdit(updated);
-          setStatusMessage(`已將保護衰減寫入「${updated.name}」的專屬輸出微調`);
+          try {
+            const updated = await api.keepVolumeGuardAsTrim();
+            setGuardDecision(null);
+            setBoot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    workspace: {
+                      ...prev.workspace,
+                      profiles: prev.workspace.profiles.map((p) =>
+                        p.id === updated.id ? updated : p,
+                      ),
+                    },
+                  }
+                : prev,
+            );
+            await refreshAnalysis(updated, routingStatus?.sampleRateHz);
+            setStatusMessage(`已將保護衰減寫入「${updated.name}」的專屬輸出微調`);
+          } catch (err) {
+            setStatusMessage(`寫入保護衰減失敗：${String(err)}`);
+          }
         }}
       />
 
@@ -731,7 +878,23 @@ export default function App() {
               onMicCalLoaded={(name) =>
                 setBoot((prev) => (prev ? { ...prev, micCalName: name } : prev))
               }
-              onProfileVerified={(updated) => void persistProfileEdit(updated)}
+              onProfileVerified={(updated) => {
+                // Backend apply_and_verify_calibration already persisted & swapped live DSP; sync UI directly!
+                setBoot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        workspace: {
+                          ...prev.workspace,
+                          profiles: prev.workspace.profiles.map((p) =>
+                            p.id === updated.id ? updated : p,
+                          ),
+                        },
+                      }
+                    : prev,
+                );
+                void refreshAnalysis(updated, routingStatus?.sampleRateHz);
+              }}
               onStatusMessage={(msg) => setStatusMessage(msg)}
             />
           )}

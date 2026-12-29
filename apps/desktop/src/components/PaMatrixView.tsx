@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Radio, RefreshCw, Sliders } from 'lucide-react';
 import { api } from '../lib/api';
-import type { Profile, TransferFunctionResult } from '../lib/types';
+import type { DspEdge, DspNode, Profile, TransferFunctionResult } from '../lib/types';
 import { MeasurementChartsCanvas } from './MeasurementChartsCanvas';
 
 interface PaBusRow {
@@ -29,16 +29,47 @@ const INITIAL_BUSES: PaBusRow[] = [
   { id: 'delay', name: 'Delay Tower 延遲喇叭', role: 'Delay Tower', delayMs: 35.0, polarityInvert: false, trimDb: -2.0, hpfHz: 95, lpfHz: null, muted: false },
 ];
 
+function hydrateBusesFromProfile(profile: Profile): PaBusRow[] {
+  const delayNode = profile.graph.nodes.find((n) => n.kind.type === 'delayAlign');
+  const xoverNode = profile.graph.nodes.find((n) => n.kind.type === 'crossoverSplit');
+  const xoHz = xoverNode?.kind.type === 'crossoverSplit' ? xoverNode.kind.crossoverHz : 80;
+  return INITIAL_BUSES.map((row) => {
+    if (row.id === 'main' && delayNode?.kind.type === 'delayAlign') {
+      return {
+        ...row,
+        delayMs: delayNode.kind.delayLMs,
+        polarityInvert: delayNode.kind.polarityL,
+        trimDb: delayNode.kind.gainLDb,
+        hpfHz: xoHz,
+      };
+    }
+    if (row.id === 'sub' && delayNode?.kind.type === 'delayAlign') {
+      return {
+        ...row,
+        delayMs: delayNode.kind.delayRMs,
+        polarityInvert: delayNode.kind.polarityR,
+        trimDb: delayNode.kind.gainRDb,
+        lpfHz: xoHz,
+      };
+    }
+    return row;
+  });
+}
+
 export function PaMatrixView({
   activeProfile,
   onUpdateProfile,
   onStatusMessage,
 }: PaMatrixViewProps) {
-  const [buses, setBuses] = useState<PaBusRow[]>(INITIAL_BUSES);
+  const [buses, setBuses] = useState<PaBusRow[]>(() => hydrateBusesFromProfile(activeProfile));
   const [cohThreshold, setCohThreshold] = useState(0.7);
   const [useSimulated, setUseSimulated] = useState(true);
   const [busy, setBusy] = useState(false);
   const [tf, setTf] = useState<TransferFunctionResult | null>(null);
+
+  useEffect(() => {
+    setBuses(hydrateBusesFromProfile(activeProfile));
+  }, [activeProfile.id]);
 
   const updateBus = (id: string, patch: Partial<PaBusRow>) => {
     setBuses((prev) => prev.map((b) => (b.id === id ? { ...b, ...patch } : b)));
@@ -74,40 +105,101 @@ export function PaMatrixView({
     const subBus = buses.find((b) => b.id === 'sub');
     if (!mainBus || !subBus) return;
 
+    let nodes: DspNode[] = [...activeProfile.graph.nodes];
+    let edges: DspEdge[] = [...activeProfile.graph.edges];
+    let insertedDelay = false;
+
+    const hasDelay = nodes.some((n) => n.kind.type === 'delayAlign');
+    if (!hasDelay) {
+      // Automatically insert a DelayAlign node right before the Limiter (or Output) so settings take real effect!
+      const anchor =
+        nodes.find((n) => n.kind.type === 'truePeakLimiter') ??
+        nodes.find((n) => n.kind.type === 'output');
+      const incoming = anchor ? edges.find((e) => e.toNode === anchor.id) : undefined;
+      if (anchor && incoming) {
+        const delayId = `pa-delay-${Date.now()}`;
+        nodes.push({
+          id: delayId,
+          label: 'PA 時間對齊與極性',
+          enabled: true,
+          x: Math.max(80, anchor.x - 160),
+          y: anchor.y,
+          kind: {
+            type: 'delayAlign',
+            delayLMs: mainBus.delayMs,
+            delayRMs: subBus.delayMs,
+            polarityL: mainBus.polarityInvert,
+            polarityR: subBus.polarityInvert,
+            gainLDb: mainBus.trimDb,
+            gainRDb: subBus.trimDb,
+          },
+        });
+        edges = edges.filter((e) => e.id !== incoming.id);
+        edges.push(
+          {
+            id: `e-pa-in-${Date.now()}`,
+            fromNode: incoming.fromNode,
+            fromPort: incoming.fromPort,
+            toNode: delayId,
+            toPort: 0,
+            gainDb: incoming.gainDb,
+          },
+          {
+            id: `e-pa-out-${Date.now()}`,
+            fromNode: delayId,
+            fromPort: 0,
+            toNode: anchor.id,
+            toPort: anchor.kind.type === 'mixer' ? incoming.toPort : 0,
+            gainDb: 0,
+          },
+        );
+        insertedDelay = true;
+      }
+    } else {
+      nodes = nodes.map((n) => {
+        if (n.kind.type === 'delayAlign') {
+          return {
+            ...n,
+            enabled: true,
+            kind: {
+              ...n.kind,
+              delayLMs: mainBus.delayMs,
+              delayRMs: subBus.delayMs,
+              polarityL: mainBus.polarityInvert,
+              polarityR: subBus.polarityInvert,
+              gainLDb: mainBus.trimDb,
+              gainRDb: subBus.trimDb,
+            },
+          };
+        }
+        return n;
+      });
+    }
+
+    const hasCrossover = nodes.some((n) => n.kind.type === 'crossoverSplit');
+    if (hasCrossover && mainBus.hpfHz) {
+      nodes = nodes.map((n) =>
+        n.kind.type === 'crossoverSplit'
+          ? { ...n, kind: { ...n.kind, crossoverHz: mainBus.hpfHz! } }
+          : n,
+      );
+    }
+
     const updated: Profile = {
       ...activeProfile,
       topology: {
         multiWayPa: { busNames: buses.map((b) => b.name) },
       },
-      graph: {
-        ...activeProfile.graph,
-        nodes: activeProfile.graph.nodes.map((n) => {
-          if (n.kind.type === 'delayAlign') {
-            return {
-              ...n,
-              kind: {
-                ...n.kind,
-                delayLMs: mainBus.delayMs,
-                delayRMs: subBus.delayMs,
-                polarityL: mainBus.polarityInvert,
-                polarityR: subBus.polarityInvert,
-                gainLDb: mainBus.trimDb,
-                gainRDb: subBus.trimDb,
-              },
-            };
-          }
-          if (n.kind.type === 'crossoverSplit' && mainBus.hpfHz) {
-            return {
-              ...n,
-              kind: { ...n.kind, crossoverHz: mainBus.hpfHz },
-            };
-          }
-          return n;
-        }),
-      },
+      graph: { nodes, edges },
     };
     onUpdateProfile(updated);
-    onStatusMessage('已將 PA 匯流排時間對齊與極性參數同步寫入目前 Profile 節點圖');
+    onStatusMessage(
+      insertedDelay
+        ? '已自動插入「PA 時間對齊與極性」節點並套用 Main / Sub 延遲與極性（Front Fill / Delay Tower 僅供現場規劃參考）'
+        : hasCrossover
+          ? '已將 Main / Sub 延遲、極性與分頻點同步至目前 Profile 節點（Front Fill / Delay Tower 僅供現場規劃參考）'
+          : '已將 Main / Sub 延遲與極性同步至目前 Profile 的時間對齊節點（如需分頻請於主控台加入 2.1 分頻節點）',
+    );
   };
 
   return (

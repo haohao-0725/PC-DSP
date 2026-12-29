@@ -4,6 +4,7 @@ import type {
   MeasurementCaptureResult,
   TransferFunctionResult,
 } from '../lib/types';
+import { useCanvasResize } from '../lib/useCanvasResize';
 
 export type MeasurementChartTab =
   | 'fr'
@@ -47,6 +48,7 @@ export function MeasurementChartsCanvas({
   coherenceThreshold = 0.7,
 }: MeasurementChartsCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
   const [cursorText, setCursorText] = useState<string>('');
 
   const activeCapture = afterCapture ?? beforeCapture;
@@ -401,7 +403,7 @@ export function MeasurementChartsCanvas({
     }
 
     ctx.restore();
-  }, [tab, beforeCapture, afterCapture, autoeq, transferFn, activeCapture, coherenceThreshold]);
+  }, [tab, beforeCapture, afterCapture, autoeq, transferFn, activeCapture, coherenceThreshold, resizeTick]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();

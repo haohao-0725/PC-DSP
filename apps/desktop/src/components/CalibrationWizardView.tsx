@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
@@ -78,6 +78,17 @@ export function CalibrationWizardView({
   const [verifiedScore, setVerifiedScore] = useState<{ before: number; after: number } | null>(null);
   const [showEssInfo, setShowEssInfo] = useState(false);
   const [showTargetGuide, setShowTargetGuide] = useState(false);
+
+  // Reset stale measurement captures & sync guardrails ONLY when switching to a different Profile ID
+  useEffect(() => {
+    setBeforeCapture(null);
+    setAfterCapture(null);
+    setAutoeqResult(null);
+    setVerifiedScore(null);
+    setMaxBoostDb(activeProfile.guardrails.maxBoostDb);
+    setExpertUnlocked(activeProfile.guardrails.expertUnlocked);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProfile.id]);
 
   const buildTargetCurve = (): TargetCurve => {
     switch (targetPreset) {
