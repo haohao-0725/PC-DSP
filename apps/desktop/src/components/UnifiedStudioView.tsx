@@ -1735,7 +1735,16 @@ export function UnifiedStudioView({
                       true,
                     )
                   }
+                  onChangeBandQ={(id, q) =>
+                    updateSelectedEqBands(
+                      (bands) => bands.map((b) => (b.id === id ? { ...b, q } : b)),
+                      true,
+                    )
+                  }
                 />
+              </div>
+              <div className="text-[11px] text-[#737c8a] flex items-center justify-between px-0.5">
+                <span>提示：拖曳編號圓點調整頻率／增益，將游標停在圓點上滾動滑鼠滾輪可直接調整 Q 值（按住 Shift 精細微調）。</span>
               </div>
 
               {analysis && analysis.warnings.length > 0 && (
@@ -1782,115 +1791,138 @@ export function UnifiedStudioView({
                     目前沒有 EQ 頻段。可前往「聲學量測校正」自動計算，或按上方「新增頻段／匯入濾波檔」。
                   </div>
                 ) : (
-                  selectedEqBands.map((b) => (
-                    <div
-                      key={b.id}
-                      onClick={() => setSelectedBandId(b.id)}
-                      className={`grid grid-cols-[28px_104px_96px_90px_76px_112px_30px] items-center gap-2 px-2.5 py-1.5 rounded border ${
-                        selectedBandId === b.id
-                          ? 'bg-[#20242b] border-[#38bdf8]/40'
-                          : 'bg-[#121418] border-[rgba(236,239,244,0.06)]'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={b.enabled}
-                        onChange={(e) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id ? { ...x, enabled: e.target.checked } : x,
-                            ),
-                          )
-                        }
-                      />
-                      <select
-                        value={typeof b.filterType === 'string' ? b.filterType : 'peaking'}
-                        disabled={typeof b.filterType !== 'string'}
-                        onChange={(e) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id
-                                ? { ...x, filterType: e.target.value as PeqBand['filterType'] }
-                                : x,
-                            ),
-                          )
-                        }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs"
-                      >
-                        <option value="peaking">PK 鐘形</option>
-                        <option value="lowShelf">LS 低架</option>
-                        <option value="highShelf">HS 高架</option>
-                        <option value="highPass">HP 高通</option>
-                        <option value="lowPass">LP 低通</option>
-                        <option value="notch">NO 陷波</option>
-                      </select>
-                      <DraftNumberInput
-                        step={5}
-                        min={10}
-                        max={22000}
-                        ariaLabel="頻率 Hz"
-                        value={b.freqHz}
-                        onCommit={(val) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) => (x.id === b.id ? { ...x, freqHz: val } : x)),
-                          )
-                        }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
-                      />
-                      <DraftNumberInput
-                        step={0.2}
-                        min={-30}
-                        max={24}
-                        ariaLabel="增益 dB"
-                        value={b.gainDb}
-                        onCommit={(val) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) => (x.id === b.id ? { ...x, gainDb: val } : x)),
-                          )
-                        }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
-                      />
-                      <DraftNumberInput
-                        step={0.1}
-                        min={0.1}
-                        max={25}
-                        ariaLabel="Q 值"
-                        value={b.q}
-                        onCommit={(val) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) => (x.id === b.id ? { ...x, q: val } : x)),
-                          )
-                        }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
-                      />
-                      <select
-                        value={b.topology}
-                        onChange={(e) =>
-                          updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id
-                                ? { ...x, topology: e.target.value as PeqBand['topology'] }
-                                : x,
-                            ),
-                          )
-                        }
-                        className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs text-[#a0a8b4]"
-                      >
-                        <option value="analogMatched">Matched-Z</option>
-                        <option value="standardRbj">RBJ</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateSelectedEqBands((bands) => bands.filter((x) => x.id !== b.id))
-                        }
-                        title="刪除此頻段"
-                        className="p-1 text-[#737c8a] hover:text-[#e5484d] cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                  <>
+                    <div className="grid grid-cols-[26px_24px_104px_96px_90px_76px_112px_30px] items-center gap-2 px-2.5 text-[11px] text-[#737c8a]">
+                      <span className="text-center">#</span>
+                      <span className="text-center">啟</span>
+                      <span>濾波類型</span>
+                      <span>頻率 (Hz)</span>
+                      <span>增益 (dB)</span>
+                      <span>Q 值</span>
+                      <span>演算法</span>
+                      <span />
                     </div>
-                  ))
+                    {selectedEqBands.map((b, idx) => (
+                      <div
+                        key={b.id}
+                        onClick={() => setSelectedBandId(b.id)}
+                        className={`grid grid-cols-[26px_24px_104px_96px_90px_76px_112px_30px] items-center gap-2 px-2.5 py-1.5 rounded border ${
+                          selectedBandId === b.id
+                            ? 'bg-[#20242b] border-[#38bdf8]/40'
+                            : 'bg-[#121418] border-[rgba(236,239,244,0.06)]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-flex items-center justify-center w-5 h-5 rounded-full font-mono-num text-[11px] font-bold border ${
+                            !b.enabled
+                              ? 'bg-[#1f242c] border-[#4b5563] text-[#6b7280]'
+                              : selectedBandId === b.id
+                                ? 'bg-[#38bdf8] border-[#eceff4] text-[#0b0f14]'
+                                : 'bg-[#141c26] border-[#38bdf8]/70 text-[#eceff4]'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={b.enabled}
+                          onChange={(e) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) =>
+                                x.id === b.id ? { ...x, enabled: e.target.checked } : x,
+                              ),
+                            )
+                          }
+                        />
+                        <select
+                          value={typeof b.filterType === 'string' ? b.filterType : 'peaking'}
+                          disabled={typeof b.filterType !== 'string'}
+                          onChange={(e) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) =>
+                                x.id === b.id
+                                  ? { ...x, filterType: e.target.value as PeqBand['filterType'] }
+                                  : x,
+                              ),
+                            )
+                          }
+                          className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs"
+                        >
+                          <option value="peaking">PK 鐘形</option>
+                          <option value="lowShelf">LS 低架</option>
+                          <option value="highShelf">HS 高架</option>
+                          <option value="highPass">HP 高通</option>
+                          <option value="lowPass">LP 低通</option>
+                          <option value="notch">NO 陷波</option>
+                        </select>
+                        <DraftNumberInput
+                          step={5}
+                          min={10}
+                          max={22000}
+                          ariaLabel="頻率 Hz"
+                          value={b.freqHz}
+                          onCommit={(val) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) => (x.id === b.id ? { ...x, freqHz: val } : x)),
+                            )
+                          }
+                          className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
+                        />
+                        <DraftNumberInput
+                          step={0.2}
+                          min={-30}
+                          max={24}
+                          ariaLabel="增益 dB"
+                          value={b.gainDb}
+                          onCommit={(val) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) => (x.id === b.id ? { ...x, gainDb: val } : x)),
+                            )
+                          }
+                          className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
+                        />
+                        <DraftNumberInput
+                          step={0.1}
+                          min={0.1}
+                          max={25}
+                          ariaLabel="Q 值"
+                          value={b.q}
+                          onCommit={(val) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) => (x.id === b.id ? { ...x, q: val } : x)),
+                            )
+                          }
+                          className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
+                        />
+                        <select
+                          value={b.topology}
+                          onChange={(e) =>
+                            updateSelectedEqBands((bands) =>
+                              bands.map((x) =>
+                                x.id === b.id
+                                  ? { ...x, topology: e.target.value as PeqBand['topology'] }
+                                  : x,
+                              ),
+                            )
+                          }
+                          className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-1.5 py-1 text-xs text-[#a0a8b4]"
+                        >
+                          <option value="analogMatched">Matched-Z</option>
+                          <option value="standardRbj">RBJ</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSelectedEqBands((bands) => bands.filter((x) => x.id !== b.id))
+                          }
+                          title="刪除此頻段"
+                          className="p-1 text-[#737c8a] hover:text-[#e5484d] cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </>
                 )}
               </div>
             </div>

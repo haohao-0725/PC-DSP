@@ -459,7 +459,7 @@ pub fn eval_profile_analysis(
     sample_rate_hz: Option<u32>,
 ) -> Result<ProfileCurveAnalysis, String> {
     let sr = sample_rate_hz.unwrap_or(48_000).max(44_100) as f64;
-    let freqs_hz = log_freq_grid(20.0, (sr * 0.48).min(20_000.0), 220);
+    let freqs_hz = log_freq_grid(20.0, (sr * 0.48).min(20_000.0), 768);
     let (chain_l, chain_r, _) = profile.graph.collect_linear_biquads(sr);
     let (mag_l_db, phase_l_deg, group_delay_l_ms) = eval_chain_curves(&chain_l, &freqs_hz, sr);
     let (mag_r_db, _, _) = eval_chain_curves(&chain_r, &freqs_hz, sr);

@@ -50,7 +50,7 @@ pub struct TelemetrySnapshot {
 
 impl Default for TelemetrySnapshot {
     fn default() -> Self {
-        let rta_freqs_hz = log_freq_grid(25.0, 20_000.0, 64);
+        let rta_freqs_hz = log_freq_grid(20.0, 20_000.0, 192);
         let rta_bins_db = vec![-120.0; rta_freqs_hz.len()];
         Self {
             input_peak_l_db: -120.0,
@@ -83,7 +83,7 @@ impl Default for TelemetrySnapshot {
     }
 }
 
-/// Real-time audio telemetry analyzer (dBFS, True Peak, EBU R128 LUFS, 64-band RTA).
+/// Real-time audio telemetry analyzer (dBFS, True Peak, EBU R128 LUFS, 192-band hi-res RTA).
 pub struct TelemetryMeter {
     sample_rate_hz: u32,
     ebur: Option<EbuR128>,
@@ -102,14 +102,14 @@ pub struct TelemetryMeter {
 impl TelemetryMeter {
     pub fn new(sample_rate_hz: u32) -> Self {
         let ebur = EbuR128::new(2, sample_rate_hz, Mode::M | Mode::S | Mode::TRUE_PEAK).ok();
-        let rta_fft_size = 2048usize;
+        let rta_fft_size = 4096usize;
         let mut planner = RealFftPlanner::<f64>::new();
         let rta_r2c = planner.plan_fft_forward(rta_fft_size);
         let rta_spec_buf = rta_r2c.make_output_vec();
         let rta_window: Vec<f64> = (0..rta_fft_size)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (rta_fft_size - 1) as f64).cos()))
             .collect();
-        let rta_freqs_hz = log_freq_grid(25.0, (sample_rate_hz as f64 * 0.45).min(20_000.0), 64);
+        let rta_freqs_hz = log_freq_grid(20.0, (sample_rate_hz as f64 * 0.48).min(20_000.0), 192);
         let rta_smoothed_db = vec![-110.0; rta_freqs_hz.len()];
 
         Self {
@@ -190,7 +190,7 @@ impl TelemetryMeter {
             (-70.0, -70.0, linear_to_db(op_l.max(op_r)))
         };
 
-        // Compute 64-band smoothed RTA
+        // Compute 192-band hi-res smoothed RTA
         self.compute_rta();
 
         let rms_l = if n > 0 { (sq_l / n as f64).sqrt() } else { 0.0 };
@@ -244,18 +244,35 @@ impl TelemetryMeter {
 
         let norm = 2.0 / (n as f64 * 0.5);
         let fs = self.sample_rate_hz as f64;
+        // 1/24-octave band integration with sub-bin linear interpolation in the bass (< 250 Hz)
+        // so the real-time spectrum displays a silky-smooth curve across 20 Hz - 20 kHz.
+        let half_oct = 2.0_f64.powf(1.0 / 24.0);
         for (i, &fc) in self.rta_freqs_hz.iter().enumerate() {
-            let f_lo = fc / 2.0_f64.powf(1.0 / 12.0);
-            let f_hi = fc * 2.0_f64.powf(1.0 / 12.0);
-            let b_lo = ((f_lo * n as f64 / fs).floor() as usize).clamp(1, bins - 1);
-            let b_hi = ((f_hi * n as f64 / fs).ceil() as usize).clamp(b_lo, bins - 1);
+            let exact_bin = fc * n as f64 / fs;
+            let f_lo = fc / half_oct;
+            let f_hi = fc * half_oct;
+            let b_lo_f = f_lo * n as f64 / fs;
+            let b_hi_f = f_hi * n as f64 / fs;
 
-            let mut pwr = 0.0;
-            for bin in &spec[b_lo..=b_hi] {
-                let m = bin.norm() * norm;
-                pwr += m * m;
-            }
-            let db = linear_to_db((pwr / (b_hi - b_lo + 1) as f64).sqrt()).clamp(-110.0, 6.0);
+            let mag = if b_hi_f - b_lo_f < 1.5 {
+                // Fine bass region: fractional linear interpolation between adjacent FFT bins
+                let k0 = (exact_bin.floor() as usize).clamp(1, bins - 2);
+                let frac = (exact_bin - k0 as f64).clamp(0.0, 1.0);
+                let m0 = spec[k0].norm() * norm;
+                let m1 = spec[k0 + 1].norm() * norm;
+                m0 * (1.0 - frac) + m1 * frac
+            } else {
+                let b_lo = (b_lo_f.floor() as usize).clamp(1, bins - 1);
+                let b_hi = (b_hi_f.ceil() as usize).clamp(b_lo, bins - 1);
+                let mut pwr = 0.0;
+                for bin in &spec[b_lo..=b_hi] {
+                    let m = bin.norm() * norm;
+                    pwr += m * m;
+                }
+                (pwr / (b_hi - b_lo + 1) as f64).sqrt()
+            };
+
+            let db = linear_to_db(mag).clamp(-110.0, 6.0);
             // Smooth visual ballistics (fast attack, smooth decay)
             let prev = self.rta_smoothed_db[i];
             self.rta_smoothed_db[i] = if db > prev {
