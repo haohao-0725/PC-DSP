@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.5"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.6"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.5</string>
-            <key>CFBundleVersion</key><string>1.1.5</string>
+            <key>CFBundleShortVersionString</key><string>1.1.6</string>
+            <key>CFBundleVersion</key><string>1.1.6</string>
           </dict>
           </plist>
           EOF
@@ -227,15 +227,17 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.5 單一實例防重複啟動＋第三方 QA 全面健檢與 30+ 項即時音訊／穩定性修復
-          - **Windows 防重複啟動雙實體＋跨平台視窗喚起**：整合 `tauri-plugin-single-instance`，關閉至系統匣後再次點擊 `pc-dsp.exe` 直接喚起原視窗（絕不再出現兩個背景常駐實體）；同步補齊最小化視窗還原、macOS Dock 重新開啟喚醒、`Exit` 乾淨停引擎與系統匣 Bypass 即時同步。
-          - **全面強化聽力與單體安全保護（Switch Volume Guard）**：全域 Bypass 升級為 25 ms 等功率交叉淡變與獨立乾／濕雙軌音量保護；刪除／新建／匯入預設正確呈現音量保護橫幅；「保留為此檔輸出微調」改採單區塊原子切換零音量突衝。
-          - **100% 零 `malloc`／零 `Drop` 即時音訊引擎與驅動強化**：
-            - 所有 Profile 音量分析與 FIR FFT 移至控制執行緒，淘汰 DSP 圖交由有界無鎖環狀緩衝回收；外部 CLAP 宿主新增共享模組參考計數。
-            - 重寫 `PC-DSP Monitor.clap` DAW 監聽外掛為無鎖 SPSC + 背景自動熱更新；修復 macOS `PC-DSP Audio.driver` 環狀緩衝並發競爭與 `O(1)` 休眠喚醒時間戳。
-            - 修復關閉 ASRC 丟棄輸入幀、ASRC 欠載凍結與高取樣率水位縮放、單／奇數聲道串音、>4096 frames 分段處理、補齊 `I16`/`I32`/`U16` 硬體輸出、`TruePeakLimiter` 平滑前瞻視窗、96/192 kHz 遙測吞吐量與即時節點峰值。
-            - 修復 AutoEQ 啟用 FIR 雙重校正並將 FIR 納入 Auto-Headroom、濾波與 `.nam` 載入 `NaN`/穩定性防護、NAM `2x` 高八度偏移修正、濾波 `.txt` 左右獨立聲道往返、硬體量測自動重取樣與 Dual-FFT 延遲對齊。
-          - **桌面端流暢度與資料保護**：耗時操作改採非同步背景執行不凍結視窗、`workspace.json` 無損升級與損壞自動備份、啟動自動重載麥克風校準檔、修復 React 19 非同步狀態回滾、節點拖曳零重編譯、EQ 支援自由鍵入負號，以及全圖表 `ResizeObserver` 清晰重繪。
+          ### ✨ v1.1.6 零延遲即時旋鈕／EQ 熱更新、消除切換「揪」聲與專業 dBFS 刻度電平表
+          - **邊聽邊調零延遲就地熱更新（In-Place `LiveGraphPatch`）**：
+            - 新增 64-bit 凸穩定二階係數 5.3 ms 平滑斜坡插值與就地節點熱補丁，拖曳 EQ 頻點／新增 EQ 頻段、調整前級、Linkwitz Transform、壓縮器、限幅器 Ceiling／Release、延遲、分頻點、混音乾濕比與 NAM 推力／修剪／乾濕比時，**零重編譯、零重載 `.nam`、零清空限幅器緩衝、零爆音**。
+            - 新增非同步無磁碟寫入即時通道 `update_profile_live`，前端改採 **16 ms 領先＋尾端節流**（停止拖曳 350 ms 後才寫入設定檔，主音量推桿亦同），徹底根除原本 70 ms 防抖造成的「慢半拍」手感。
+          - **徹底消除切換 NAM 模型或大動作時出現的「揪」聲**：
+            - 收斂 64-bit ASRC 控制頻寬（`wn = 0.35 rad/s`）、將相對取樣率限幅由 `±5,000 ppm`（8.6 音分）鎖緊至人耳完全無感之 **`±500 ppm`（`< 0.86` 音分）** 並加上 `500 ppm/s` 斜率限制，杜絕排程波動引發音高彎曲「揪」音。
+            - 非即時執行緒載入 `.nam` 時自動預熱 WaveNet／LSTM 狀態並預載靜態 DC 偏壓至 DC Blocker（同時修復靜音截斷誤清 `dc_x`），載入首樣本即達 `< 1e-4` 零突波。
+            - 雙槽引擎新增 **Live Pre-Roll（預捲 96–256 samples）**，跨圖切換前先以即時音樂填滿新圖的限幅器前瞻緩衝與 NAM 歷史後再啟動 25 ms 等功率淡入淡出，並將 `switch_profile`／`save_profile` 全數非同步化（`spawn_blocking`）。
+          - **右側輸入／輸出電平表升級專業 dBFS 刻度與多段漸層**：
+            - 於 `In L/R` 與 `Out L/R` 之間加入像素級對齊之 **`0 / -6 / -12 / -18 / -24 / -36 / -48 / -60 dBFS`** 中央刻度尺、1.1 秒峰值保持標線與即時 `輸入 IN`／`輸出 OUT` 峰值數字讀數。
+            - 改為固定綠→黃→橘→紅頂帽多段漸層（不再整根變紅／變黃），搭配簡明 dBFS 判讀提示。
           EOF
 
       - uses: softprops/action-gh-release@v2

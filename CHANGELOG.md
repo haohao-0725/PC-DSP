@@ -2,7 +2,7 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
-## [Unreleased]
+## [1.1.6] - 2026-12-29
 
 ### Added
 - **即時電平表升級為專業多段漸層刻度表頭（`MeterRack`）**：於 `In L/R` 與 `Out L/R` 之間加入像素級對齊之 `0 / -6 / -12 / -18 / -24 / -36 / -48 / -60 dBFS` 中央刻度尺、1.1 秒峰值保持（Peak Hold）標線、即時輸入／輸出峰值數字讀數，以及綠→黃→橘→紅頂帽漸層顯示（不再因單一峰值整根變紅／變黃），並附帶簡明 dBFS 判讀提示。
