@@ -2,7 +2,7 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
-## [Unreleased]
+## [1.1.7] - 2026-12-29
 
 ### Added
 - **EQ 畫布編號控制點與滑鼠滾輪即時調 Q 值**（`AcousticChartCanvas`、`UnifiedStudioView`）：畫布上每個 EQ 頻段圓點直接顯示 `1, 2, 3...` 編號，並與下方頻段清單左側編號徽章一對一同步高亮；將游標停留在任一控制點上滾動滑鼠滾輪即可直接調整該點 Q 值（向上變窄、向下變寬，按住 `Shift` 精細微調，並鎖定畫布滾動避免誤捲頁面），搭配即時就地熱更新與 HUD 讀數提示。
