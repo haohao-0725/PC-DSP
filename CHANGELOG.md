@@ -2,7 +2,7 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
-## [Unreleased]
+## [1.1.5] - 2026-12-29
 
 ### Fixed
 - **修復 Windows 重複啟動雙實體與跨平台系統匣／Dock 喚起問題**：整合官方 `tauri-plugin-single-instance`（關閉視窗縮至系統匣後再次點擊 `pc-dsp.exe` 直接喚起既有視窗，絕不再出現兩個背景常駐實體）、補齊最小化視窗 `unminimize()` 還原、支援 macOS Dock `RunEvent::Reopen` 喚醒與 `RunEvent::Exit` 乾淨停止引擎，並透過事件即時同步系統匣 Bypass 切換與前端狀態。

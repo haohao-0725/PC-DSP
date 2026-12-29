@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/haohao-0725/PC-DSP?label=Download%20Release&color=38bdf8)](https://github.com/haohao-0725/PC-DSP/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34c77b.svg)](LICENSE)
 
-> **最新版本：`v1.1.4`** — 提供 **Windows 64-bit 免安裝 `.exe`** 與 **macOS Universal（Apple Silicon + Intel）`.dmg`（內附原生免核心權限虛擬驅動 `PC-DSP Audio.driver`）**，請直接前往 [Releases 頁面](https://github.com/haohao-0725/PC-DSP/releases) 下載！
+> **最新版本：`v1.1.5`** — 提供 **Windows 64-bit 免安裝 `.exe`** 與 **macOS Universal（Apple Silicon + Intel）`.dmg`（內附原生免核心權限虛擬驅動 `PC-DSP Audio.driver`）**，請直接前往 [Releases 頁面](https://github.com/haohao-0725/PC-DSP/releases) 下載！
 
 ---
 
@@ -40,7 +40,7 @@
 
 ### macOS（Apple Silicon M1–M4 & Intel Universal）
 
-1. 從 [Releases](https://github.com/haohao-0725/PC-DSP/releases) 下載 **`PC-DSP_1.1.4_universal.dmg`**（內已同時包含 **`PC-DSP.app`** 與原生虛擬驅動 **`PC-DSP Audio.driver`**）。
+1. 從 [Releases](https://github.com/haohao-0725/PC-DSP/releases) 下載 **`PC-DSP_1.1.5_universal.dmg`**（內已同時包含 **`PC-DSP.app`** 與原生虛擬驅動 **`PC-DSP Audio.driver`**）。
 2. **首次開啟解除 Gatekeeper 安全性提示**（開源軟體未經付費 Apple 公證）：
    將 `PC-DSP.app` 拖入「應用程式」後，於終端機執行：
    ```bash
