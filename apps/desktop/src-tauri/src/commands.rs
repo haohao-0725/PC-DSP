@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::Arc;
 
 use pcdsp_audio::{
     devices::{list_audio_inventory, AudioInventory},
@@ -65,6 +66,40 @@ pub struct ProfileSwitchResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProfileMutationResponse {
+    pub profile: Profile,
+    pub guard_decision: SwitchGuardDecision,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProfileResponse {
+    pub active_profile_id: String,
+    pub guard_decision: Option<SwitchGuardDecision>,
+}
+
+/// Returns true when two profiles differ ONLY in visual canvas node `(x, y)` coordinates
+/// so dragging nodes on the canvas never triggers redundant DSP graph recompilation!
+fn only_node_positions_changed(a: &Profile, b: &Profile) -> bool {
+    if a.id != b.id
+        || a.name != b.name
+        || a.output_group != b.output_group
+        || a.topology != b.topology
+        || a.target_curve != b.target_curve
+        || a.guardrails != b.guardrails
+        || (a.output_trim_db - b.output_trim_db).abs() > 1e-12
+        || a.graph.edges != b.graph.edges
+        || a.graph.nodes.len() != b.graph.nodes.len()
+    {
+        return false;
+    }
+    a.graph.nodes.iter().zip(b.graph.nodes.iter()).all(|(na, nb)| {
+        na.id == nb.id && na.label == nb.label && na.enabled == nb.enabled && na.kind == nb.kind
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProfileCurveAnalysis {
     pub freqs_hz: Vec<f64>,
     pub mag_l_db: Vec<f64>,
@@ -97,19 +132,24 @@ pub fn list_audio_devices() -> Result<AudioInventory, String> {
 }
 
 #[tauri::command]
-pub fn apply_routing(
+pub async fn apply_routing(
     config: RoutingConfig,
     state: State<'_, AppState>,
 ) -> Result<RoutingStatus, String> {
-    let mut g = state.0.lock().map_err(|e| e.to_string())?;
-    let active = g.active_profile();
-    let status = g
-        .engine
-        .start(config.clone(), &active)
-        .map_err(|e| e.to_string())?;
-    g.workspace.routing = config;
-    save_workspace(&g.workspace)?;
-    Ok(status)
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        let active = g.active_profile();
+        let status = g
+            .engine
+            .start(config.clone(), &active)
+            .map_err(|e| e.to_string())?;
+        g.workspace.routing = config;
+        save_workspace(&g.workspace)?;
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("啟動路由任務失敗：{e}"))?
 }
 
 #[tauri::command]
@@ -146,6 +186,8 @@ pub fn switch_profile(
         .map_err(|e| e.to_string())?;
     g.workspace.active_profile_id = next.id.clone();
     g.last_guard_decision = Some(decision.clone());
+    // Clear previous device's calibration sweep when switching profiles so speaker EQ is never applied to headphones
+    g.last_before_capture = None;
     save_workspace(&g.workspace)?;
     g.sync_active_profile_file();
 
@@ -176,18 +218,22 @@ pub fn keep_volume_guard_as_trim(state: State<'_, AppState>) -> Result<Profile, 
         .map(|d| d.temporary_attenuation_db)
         .unwrap_or(0.0);
     let active_id = g.workspace.active_profile_id.clone();
-    let updated = {
-        let p = g
-            .workspace
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == active_id)
-            .ok_or_else(|| "找不到目前 Profile".to_string())?;
-        p.output_trim_db = (p.output_trim_db + atten).clamp(-48.0, 12.0);
-        p.clone()
-    };
-    g.engine.release_volume_guard();
-    let _ = g.engine.swap_profile(&updated, &updated);
+    let mut updated = g
+        .workspace
+        .profiles
+        .iter()
+        .find(|p| p.id == active_id)
+        .cloned()
+        .ok_or_else(|| "找不到目前 Profile".to_string())?;
+    updated.output_trim_db = (updated.output_trim_db + atten).clamp(-48.0, 12.0);
+
+    // Atomically swap trimmed graph & release guard on the exact same audio block (zero loudness jump!)
+    g.engine
+        .swap_profile_and_release_guard(&updated)
+        .map_err(|e| e.to_string())?;
+    if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == active_id) {
+        *slot = updated.clone();
+    }
     g.last_guard_decision = None;
     save_workspace(&g.workspace)?;
     g.sync_active_profile_file();
@@ -203,14 +249,29 @@ pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<Prof
         .map_err(|e| e.to_string())?;
 
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    let is_active = g.workspace.active_profile_id == profile.id;
+    let layout_only = g
+        .workspace
+        .profiles
+        .iter()
+        .find(|p| p.id == profile.id)
+        .map(|existing| only_node_positions_changed(existing, &profile))
+        .unwrap_or(false);
+
+    // Compile & swap live DSP BEFORE persisting so invalid parameters are cleanly rejected & rolled back
+    if is_active && !layout_only {
+        g.engine
+            .swap_profile(&profile, &profile)
+            .map_err(|e| e.to_string())?;
+    }
+
     if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == profile.id) {
         *slot = profile.clone();
     } else {
         g.workspace.profiles.push(profile.clone());
     }
 
-    if g.workspace.active_profile_id == profile.id {
-        let _ = g.engine.swap_profile(&profile, &profile);
+    if is_active && !layout_only {
         g.sync_active_profile_file();
     }
     save_workspace(&g.workspace)?;
@@ -223,7 +284,7 @@ pub fn create_profile(
     output_group: OutputGroup,
     template: String,
     state: State<'_, AppState>,
-) -> Result<Profile, String> {
+) -> Result<ProfileMutationResponse, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("請輸入預設名稱".to_string());
@@ -237,12 +298,20 @@ pub fn create_profile(
 
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
     let prev = g.active_profile();
+    let guard_decision = g
+        .engine
+        .swap_profile(&prev, &created)
+        .map_err(|e| e.to_string())?;
     g.workspace.profiles.push(created.clone());
     g.workspace.active_profile_id = created.id.clone();
-    let _ = g.engine.swap_profile(&prev, &created);
+    g.last_guard_decision = Some(guard_decision.clone());
+    g.last_before_capture = None;
     save_workspace(&g.workspace)?;
     g.sync_active_profile_file();
-    Ok(created)
+    Ok(ProfileMutationResponse {
+        profile: created,
+        guard_decision,
+    })
 }
 
 #[tauri::command]
@@ -314,20 +383,36 @@ pub fn duplicate_profile(
 }
 
 #[tauri::command]
-pub fn delete_profile(profile_id: String, state: State<'_, AppState>) -> Result<String, String> {
+pub fn delete_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<DeleteProfileResponse, String> {
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
     if g.workspace.profiles.len() <= 1 {
         return Err("至少需保留一個設定檔".to_string());
     }
+    let prev = g.active_profile();
+    let deleting_active = g.workspace.active_profile_id == profile_id;
     g.workspace.profiles.retain(|p| p.id != profile_id);
-    if g.workspace.active_profile_id == profile_id {
+
+    let mut guard_decision = None;
+    if deleting_active {
         let fallback = g.workspace.profiles[0].clone();
         g.workspace.active_profile_id = fallback.id.clone();
-        let _ = g.engine.swap_profile(&fallback, &fallback);
+        let dec = g
+            .engine
+            .swap_profile(&prev, &fallback)
+            .map_err(|e| e.to_string())?;
+        g.last_guard_decision = Some(dec.clone());
+        g.last_before_capture = None;
+        guard_decision = Some(dec);
         g.sync_active_profile_file();
     }
     save_workspace(&g.workspace)?;
-    Ok(g.workspace.active_profile_id.clone())
+    Ok(DeleteProfileResponse {
+        active_profile_id: g.workspace.active_profile_id.clone(),
+        guard_decision,
+    })
 }
 
 #[tauri::command]
@@ -375,34 +460,50 @@ pub fn import_filter_txt(
     let parsed = parse_generic_filter_txt(&text, sr).map_err(|e| e.to_string())?;
 
     let active_id = g.workspace.active_profile_id.clone();
-    let updated = {
-        let p = g
-            .workspace
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == active_id)
-            .ok_or_else(|| "找不到目前 Profile".to_string())?;
+    let mut updated = g
+        .workspace
+        .profiles
+        .iter()
+        .find(|p| p.id == active_id)
+        .cloned()
+        .ok_or_else(|| "找不到目前 Profile".to_string())?;
 
-        for node in &mut p.graph.nodes {
-            match &mut node.kind {
-                NodeKind::Preamp { mono_sum, .. } if parsed.mono_sum => {
-                    *mono_sum = true;
-                }
-                NodeKind::CalibrationEq { bands, .. } if target_layer == "calibration" => {
-                    *bands = parsed.bands.clone();
-                    node.enabled = true;
-                }
-                NodeKind::ToneEq { bands } if target_layer == "tone" => {
-                    *bands = parsed.bands.clone();
-                    node.enabled = true;
-                }
-                _ => {}
+    let mut applied_eq = false;
+    for node in &mut updated.graph.nodes {
+        match &mut node.kind {
+            NodeKind::Preamp { mono_sum, .. } if parsed.mono_sum => {
+                *mono_sum = true;
             }
+            NodeKind::CalibrationEq { bands, .. } if target_layer == "calibration" => {
+                *bands = parsed.bands.clone();
+                node.enabled = true;
+                applied_eq = true;
+            }
+            NodeKind::ToneEq { bands } if target_layer == "tone" => {
+                *bands = parsed.bands.clone();
+                node.enabled = true;
+                applied_eq = true;
+            }
+            _ => {}
         }
-        p.clone()
-    };
+    }
+    if !applied_eq {
+        let layer_label = if target_layer == "tone" {
+            "個人調音 EQ"
+        } else {
+            "聲學校正 EQ"
+        };
+        return Err(format!(
+            "目前預設中沒有「{layer_label}」節點，無法匯入濾波檔；請先切換至含 EQ 的預設或新增節點。"
+        ));
+    }
 
-    let _ = g.engine.swap_profile(&updated, &updated);
+    g.engine
+        .swap_profile(&updated, &updated)
+        .map_err(|e| e.to_string())?;
+    if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == active_id) {
+        *slot = updated.clone();
+    }
     save_workspace(&g.workspace)?;
     g.sync_active_profile_file();
     Ok(updated)
@@ -458,7 +559,7 @@ pub fn export_profile_pcdsp(
 pub fn import_profile_pcdsp(
     file_path: String,
     state: State<'_, AppState>,
-) -> Result<Profile, String> {
+) -> Result<ProfileMutationResponse, String> {
     let raw = fs::read_to_string(&file_path).map_err(|e| format!("讀取 .pcdsp 檔案失敗：{e}"))?;
     let mut profile = if let Ok(bundle) = serde_json::from_str::<PcdspProfileBundle>(&raw) {
         bundle.profile
@@ -488,12 +589,20 @@ pub fn import_profile_pcdsp(
     }
     profile.hotkey = None;
 
+    let guard_decision = g
+        .engine
+        .swap_profile(&prev, &profile)
+        .map_err(|e| e.to_string())?;
     g.workspace.profiles.push(profile.clone());
     g.workspace.active_profile_id = profile.id.clone();
-    let _ = g.engine.swap_profile(&prev, &profile);
+    g.last_guard_decision = Some(guard_decision.clone());
+    g.last_before_capture = None;
     save_workspace(&g.workspace)?;
     g.sync_active_profile_file();
-    Ok(profile)
+    Ok(ProfileMutationResponse {
+        profile,
+        guard_decision,
+    })
 }
 
 #[tauri::command]
@@ -534,12 +643,20 @@ pub fn set_muted(muted: bool, state: State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub fn set_global_bypass(bypass: bool, state: State<'_, AppState>) -> Result<(), String> {
+pub fn set_global_bypass(
+    bypass: bool,
+    state: State<'_, AppState>,
+) -> Result<SwitchGuardDecision, String> {
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
     g.global_bypass = bypass;
-    g.engine.set_global_bypass(bypass);
+    let dec = g.engine.set_global_bypass(bypass);
+    if dec.triggered {
+        g.last_guard_decision = Some(dec.clone());
+    } else if !bypass {
+        g.last_guard_decision = None;
+    }
     g.sync_active_profile_file();
-    Ok(())
+    Ok(dec)
 }
 
 #[tauri::command]
@@ -574,33 +691,53 @@ pub fn reset_xruns(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn run_calibration_sweep(
+pub async fn run_calibration_sweep(
     request: SweepCaptureRequest,
     smoothing: SmoothingMode,
     include_baseline_lt: bool,
     state: State<'_, AppState>,
 ) -> Result<MeasurementCaptureResult, String> {
-    let (base_profile, mic_cal) = {
-        let g = state.0.lock().map_err(|e| e.to_string())?;
-        let mut p = g.active_profile();
-        // During baseline sweep, bypass CalibrationEq & ToneEq so we measure raw speaker + optional LT
-        for n in &mut p.graph.nodes {
-            if matches!(n.kind, NodeKind::CalibrationEq { .. } | NodeKind::ToneEq { .. }) {
-                n.enabled = false;
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (base_profile, mic_cal, paused_routing) = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            let mut p = g.active_profile();
+            for n in &mut p.graph.nodes {
+                if matches!(n.kind, NodeKind::CalibrationEq { .. } | NodeKind::ToneEq { .. }) {
+                    n.enabled = false;
+                }
+                if !include_baseline_lt && matches!(n.kind, NodeKind::LinkwitzTransform { .. }) {
+                    n.enabled = false;
+                }
             }
-            if !include_baseline_lt && matches!(n.kind, NodeKind::LinkwitzTransform { .. }) {
-                n.enabled = false;
+            // Pause live routing during real hardware full-duplex sweeps so playback never contaminates mic capture
+            let paused = if !request.use_simulated_room && g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            };
+            (p, g.active_mic_cal.clone(), paused)
+        };
+
+        let capture_res =
+            run_ess_capture(&request, Some(&base_profile), mic_cal.as_ref(), smoothing)
+                .map_err(|e| e.to_string());
+
+        if let Ok(mut g) = st.lock() {
+            if let Some(cfg) = paused_routing {
+                let active = g.active_profile();
+                let _ = g.engine.start(cfg, &active);
+            }
+            if let Ok(ref capture) = capture_res {
+                g.last_before_capture = Some(capture.clone());
             }
         }
-        (p, g.active_mic_cal.clone())
-    };
-
-    let capture = run_ess_capture(&request, Some(&base_profile), mic_cal.as_ref(), smoothing)
-        .map_err(|e| e.to_string())?;
-    if let Ok(mut g) = state.0.lock() {
-        g.last_before_capture = Some(capture.clone());
-    }
-    Ok(capture)
+        capture_res
+    })
+    .await
+    .map_err(|e| format!("掃頻量測任務中斷：{e}"))?
 }
 
 #[tauri::command]
@@ -626,44 +763,73 @@ pub fn compute_calibration_autoeq(
 }
 
 #[tauri::command]
-pub fn apply_and_verify_calibration(
+pub async fn apply_and_verify_calibration(
     autoeq_config: AutoEqConfig,
     verify_request: SweepCaptureRequest,
     smoothing: SmoothingMode,
     state: State<'_, AppState>,
 ) -> Result<CalibrationVerifyPayload, String> {
-    let (active_profile, before, mic_cal) = {
-        let g = state.0.lock().map_err(|e| e.to_string())?;
-        let before = g
-            .last_before_capture
-            .clone()
-            .ok_or_else(|| "找不到校正前量測紀錄，請先掃頻".to_string())?;
-        (g.active_profile(), before, g.active_mic_cal.clone())
-    };
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (active_profile, before, mic_cal, paused_routing) = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            let before = g
+                .last_before_capture
+                .clone()
+                .ok_or_else(|| "找不到校正前量測紀錄，請先掃頻".to_string())?;
+            let paused = if !verify_request.use_simulated_room && g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            };
+            (g.active_profile(), before, g.active_mic_cal.clone(), paused)
+        };
 
-    let payload = apply_autoeq_and_verify(
-        &active_profile,
-        &before,
-        &autoeq_config,
-        &verify_request,
-        mic_cal.as_ref(),
-        smoothing,
-    )
-    .map_err(|e| e.to_string())?;
+        let payload_res = apply_autoeq_and_verify(
+            &active_profile,
+            &before,
+            &autoeq_config,
+            &verify_request,
+            mic_cal.as_ref(),
+            smoothing,
+        )
+        .map_err(|e| e.to_string());
 
-    let mut g = state.0.lock().map_err(|e| e.to_string())?;
-    let updated = payload.updated_profile.clone();
-    if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == updated.id) {
-        *slot = updated.clone();
-    }
-    let _ = g.engine.swap_profile(&active_profile, &updated);
-    save_workspace(&g.workspace)?;
-    g.sync_active_profile_file();
-    Ok(payload)
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        let payload = match payload_res {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(cfg) = paused_routing {
+                    let active = g.active_profile();
+                    let _ = g.engine.start(cfg, &active);
+                }
+                return Err(err);
+            }
+        };
+
+        let updated = payload.updated_profile.clone();
+        if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == updated.id) {
+            *slot = updated.clone();
+        }
+        if let Some(cfg) = paused_routing {
+            let _ = g.engine.start(cfg, &updated);
+        } else if let Ok(dec) = g.engine.swap_profile(&active_profile, &updated) {
+            if dec.triggered {
+                g.last_guard_decision = Some(dec);
+            }
+        }
+        save_workspace(&g.workspace)?;
+        g.sync_active_profile_file();
+        Ok(payload)
+    })
+    .await
+    .map_err(|e| format!("驗證掃頻任務中斷：{e}"))?
 }
 
 #[tauri::command]
-pub fn run_dual_fft_check(
+pub async fn run_dual_fft_check(
     use_simulated_room: bool,
     mic_device_name: Option<String>,
     mic_channel_index: usize,
@@ -672,28 +838,48 @@ pub fn run_dual_fft_check(
     apply_active_profile: bool,
     state: State<'_, AppState>,
 ) -> Result<TransferFunctionResult, String> {
-    let (sr, active) = {
-        let g = state.0.lock().map_err(|e| e.to_string())?;
-        (
-            g.engine.status().sample_rate_hz.max(44_100),
-            if apply_active_profile {
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (sr, active, paused_routing) = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            let sr = g.engine.status().sample_rate_hz.max(44_100);
+            let active = if apply_active_profile {
                 Some(g.active_profile())
             } else {
                 None
-            },
+            };
+            let paused = if !use_simulated_room && g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            };
+            (sr, active, paused)
+        };
+
+        let res = run_dual_fft_snapshot(
+            sr,
+            1.2,
+            active.as_ref(),
+            use_simulated_room,
+            mic_device_name.as_deref(),
+            mic_channel_index,
+            output_device_name.as_deref(),
+            output_channel_start,
         )
-    };
-    run_dual_fft_snapshot(
-        sr,
-        1.2,
-        active.as_ref(),
-        use_simulated_room,
-        mic_device_name.as_deref(),
-        mic_channel_index,
-        output_device_name.as_deref(),
-        output_channel_start,
-    )
-    .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+
+        if let Some(cfg) = paused_routing {
+            if let Ok(mut g) = st.lock() {
+                let cur = g.active_profile();
+                let _ = g.engine.start(cfg, &cur);
+            }
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("Dual-FFT 量測任務中斷：{e}"))?
 }
 
 #[tauri::command]
@@ -729,17 +915,25 @@ pub fn load_fir_wav(file_path: String) -> Result<LoadedFirWav, String> {
 }
 
 #[tauri::command]
-pub fn scan_external_plugins() -> PluginScanReport {
-    // Prefer crash-isolated sibling `pcdsp-cli` subprocess when installed beside desktop binary
-    let probe_exe = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        #[cfg(target_os = "windows")]
-        let cand = dir.join("pcdsp-cli.exe");
-        #[cfg(not(target_os = "windows"))]
-        let cand = dir.join("pcdsp-cli");
-        cand.is_file().then_some(cand)
-    });
-    scan_system_plugins(&[], probe_exe.as_deref())
+pub async fn scan_external_plugins() -> PluginScanReport {
+    tauri::async_runtime::spawn_blocking(|| {
+        // Prefer crash-isolated sibling `pcdsp-cli` subprocess when installed beside desktop binary
+        let probe_exe = std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            #[cfg(target_os = "windows")]
+            let cand = dir.join("pcdsp-cli.exe");
+            #[cfg(not(target_os = "windows"))]
+            let cand = dir.join("pcdsp-cli");
+            cand.is_file().then_some(cand)
+        });
+        scan_system_plugins(&[], probe_exe.as_deref())
+    })
+    .await
+    .unwrap_or(PluginScanReport {
+        plugins: Vec::new(),
+        scanned_paths: Vec::new(),
+        failed_files: vec!["外掛掃描背景執行緒異常終止".to_string()],
+    })
 }
 
 #[tauri::command]

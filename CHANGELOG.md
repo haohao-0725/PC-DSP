@@ -2,6 +2,20 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
+## [1.1.5] - 2026-12-29
+
+### Fixed
+- **修復 Windows 重複啟動雙實體與跨平台系統匣／Dock 喚起問題**：整合官方 `tauri-plugin-single-instance`（關閉視窗縮至系統匣後再次點擊 `pc-dsp.exe` 直接喚起既有視窗，絕不再出現兩個背景常駐實體）、補齊最小化視窗 `unminimize()` 還原、支援 macOS Dock `RunEvent::Reopen` 喚醒與 `RunEvent::Exit` 乾淨停止引擎，並透過事件即時同步系統匣 Bypass 切換與前端狀態。
+- **全面強化聽力與單體安全保護（Switch Volume Guard）**：全域 Bypass 改採獨立乾／濕雙軌保護與 25 ms 等功率交叉淡變（無爆音、無切回暴降且繼承既有護耳保護）；刪除／新建／匯入預設皆正確評估並回傳音量保護橫幅；點擊「保留為此檔輸出微調」改為單一音訊區塊原子化切換，徹底消弭瞬間音量突衝。
+- **全面修復即時音訊引擎與驅動潛在缺陷（第三方 QA 獨立審查驗證）**：
+  - 徹底達成音訊回呼執行緒 100% 零 `malloc`、零 `Drop`、零 FFT（將 `ProfileLevelInfo` 與 Switch Guard 移至控制執行緒，並以無鎖有界 `HeapRb<Box<CompiledDspGraph>>` 回收淘汰 DSP 圖）；為外部 CLAP 宿主加入共享模組參考計數防範多實體誤觸 `deinit()`。
+  - 重寫 DAW 監聽外掛（`pcdsp-monitor-plugin`）跨執行緒狀態交換為無鎖 SPSC + 滿佇列重試機制與背景檔案監聽，修復資料競爭並啟用即時熱更新與 `output_trim_db`。
+  - 移除 macOS `PC-DSP Audio.driver` 中 `ReadInput` 與 `WriteMix` 併發清除環狀緩衝的 Data Race，改由單一寫入者補零間隙並將 `GetZeroTimeStamp` 改為 `O(1)` 運算避免 Mac 長時間休眠喚醒卡頓。
+  - 修復關閉 ASRC 時丟棄緩衝輸入幀導致持續斷音、ASRC 欠載凍結重複樣本與異取樣率水位縮放、單／奇數聲道輸出串音、超過 4096 frames 回呼截斷、支援 `I16`/`I32`/`U16` 硬體輸出、`TruePeakLimiter` 0 ms 瞬切、96/192 kHz 遙測滯後、RTA FFT 快取與即時節點峰值串流。
+  - 修復 AutoEQ 啟用 FIR 時重複雙倍校正並將 FIR 正增益納入 Auto-Headroom；補齊濾波器與 `.nam` 載入之 `NaN`/穩定性/維度防護；修正 NAM `2x` 超取樣高八度偏移；補齊濾波 `.txt` 的 `Channel: L / R` 往返解析與 `workspace.json` 無損升級及損壞自動備份；啟動時自動重載前次麥克風校準檔。
+  - 修復硬體量測異取樣率自動重取樣、無鎖錄音擷取、Dual-FFT 互相關延遲對齊、量測期間自動暫停常駐引擎與動態 UTC 日期。
+  - 全面升級桌面端體驗：耗時命令全面改為 `async spawn_blocking` 消除視窗凍結；序列式遙測輪詢、節點拖曳零重編譯並支援畫布外放開、`moveNodeOrder` 防環路與刪除多埠節點自動縫合；EQ 數字輸入支援自由輸入負號、全 7 座 Canvas 綁定 `ResizeObserver`、修正 React 19 非同步狀態回滾與壓縮器 Auto-Makeup 視覺公式一致化，以及 PA 矩陣頁自動同步 `delayAlign` 節點。
+
 ## [1.1.4] - 2026-12-29
 
 ### Fixed

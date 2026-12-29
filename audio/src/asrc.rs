@@ -108,12 +108,15 @@ impl AdaptiveAsrcStereo {
         self.drift_ppm = rel_adj * 1_000_000.0;
 
         let min_needed = self.half_taps * 2 + 2;
+        let mut block_underrun = false;
 
         for i in 0..n {
-            if self.available < min_needed {
+            let next_phase = self.frac_phase + self.current_ratio;
+            let step = next_phase.floor() as usize;
+            if self.available < min_needed + step {
                 out_l[i] = 0.0;
                 out_r[i] = 0.0;
-                self.xruns += 1;
+                block_underrun = true;
                 continue;
             }
 
@@ -122,14 +125,14 @@ impl AdaptiveAsrcStereo {
             out_l[i] = sl;
             out_r[i] = sr;
 
-            self.frac_phase += self.current_ratio;
-            let step = self.frac_phase.floor() as usize;
+            self.frac_phase = next_phase - step as f64;
             if step > 0 {
-                self.frac_phase -= step as f64;
-                let adv = step.min(self.available.saturating_sub(min_needed));
-                self.read_pos = (self.read_pos + adv) & mask;
-                self.available -= adv;
+                self.read_pos = (self.read_pos + step) & mask;
+                self.available -= step;
             }
+        }
+        if block_underrun {
+            self.xruns += 1;
         }
     }
 
@@ -245,5 +248,21 @@ mod tests {
         // Output amplitude preserved
         let pk = out_l.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
         assert!((pk - 0.5).abs() < 0.02, "expected sine peak ~0.5, got {pk:.4}");
+    }
+
+    #[test]
+    fn asrc_underrun_emits_silence_and_counts_one_xrun_per_block() {
+        let mut asrc = AdaptiveAsrcStereo::new(48_000.0, 48_000.0, 256);
+        let non_zero = vec![0.75_f64; 40];
+        asrc.push_input(&non_zero, &non_zero);
+
+        let mut out_l = vec![1.0_f64; 256];
+        let mut out_r = vec![1.0_f64; 256];
+        asrc.pull_output(&mut out_l, &mut out_r);
+
+        // Must count exactly 1 underrun for the entire starved block (not 256) and emit clean 0.0 tail!
+        assert_eq!(asrc.xruns(), 1);
+        assert_eq!(out_l[255], 0.0);
+        assert_eq!(out_r[255], 0.0);
     }
 }

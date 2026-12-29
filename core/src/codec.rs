@@ -106,6 +106,7 @@ pub fn parse_generic_filter_txt(
     let mut preamp_db = 0.0;
     let mut mono_sum = false;
     let mut bands = Vec::new();
+    let mut current_channel_mask = ChannelMask::Stereo;
 
     // Handle optional `If: sampleRate == ...` / `ElseIf:` / `EndIf:` conditional blocks
     let mut in_cond = false;
@@ -152,6 +153,23 @@ pub fn parse_generic_filter_txt(
             continue;
         }
 
+        if lower.starts_with("channel:") {
+            if let Some(after) = line.split_once(':').map(|(_, rhs)| rhs) {
+                let toks: Vec<String> = after
+                    .split_whitespace()
+                    .map(|s| s.to_ascii_uppercase())
+                    .collect();
+                let has_l = toks.iter().any(|t| t == "L" || t == "LEFT" || t == "ALL");
+                let has_r = toks.iter().any(|t| t == "R" || t == "RIGHT" || t == "ALL");
+                current_channel_mask = match (has_l, has_r) {
+                    (true, false) => ChannelMask::Left,
+                    (false, true) => ChannelMask::Right,
+                    _ => ChannelMask::Stereo,
+                };
+            }
+            continue;
+        }
+
         if lower.starts_with("copy:") && lower.contains("0.5*l") && lower.contains("0.5*r") {
             mono_sum = true;
             continue;
@@ -159,13 +177,16 @@ pub fn parse_generic_filter_txt(
 
         if lower.starts_with("preamp:") {
             if let Some(val) = line.split_whitespace().nth(1).and_then(|s| s.parse::<f64>().ok()) {
-                preamp_db += val;
+                if val.is_finite() {
+                    preamp_db += val;
+                }
             }
             continue;
         }
 
         if lower.starts_with("filter") {
-            if let Some(band) = parse_filter_line(line, bands.len() + 1) {
+            if let Some(mut band) = parse_filter_line(line, bands.len() + 1) {
+                band.channel_mask = current_channel_mask;
                 bands.push(band);
             }
         }
@@ -286,16 +307,44 @@ pub fn export_generic_filter_txt(profile: &Profile, sample_rate_hz: u32) -> Stri
     out.push_str(&format!("# PC-DSP Exported Filter Profile: {}\n", profile.name));
     out.push_str(&format!("# Sample Rate: {} Hz\n", sample_rate_hz));
 
-    let auto_headroom = profile.graph.compute_auto_headroom_db(
-        sample_rate_hz as f64,
-        profile.guardrails.auto_headroom_margin_db,
-    );
+    let has_auto_headroom = profile.graph.active_reachable_indices().into_iter().any(|i| {
+        let n = &profile.graph.nodes[i];
+        n.enabled
+            && matches!(
+                n.kind,
+                NodeKind::Preamp {
+                    auto_headroom: true,
+                    ..
+                }
+            )
+    });
+    let auto_headroom = if has_auto_headroom {
+        profile.graph.compute_auto_headroom_db(
+            sample_rate_hz as f64,
+            profile.guardrails.auto_headroom_margin_db,
+        )
+    } else {
+        0.0
+    };
     let (_, _, manual_preamp) = profile.graph.collect_linear_biquads(sample_rate_hz as f64);
     let total_preamp = manual_preamp + auto_headroom;
     out.push_str(&format!("Preamp: {total_preamp:.2} dB\n"));
 
+    let mut active_mask = ChannelMask::Stereo;
+    let emit_channel = |out: &mut String, mask: ChannelMask, cur: &mut ChannelMask| {
+        if mask != *cur {
+            match mask {
+                ChannelMask::Stereo => out.push_str("Channel: L R\n"),
+                ChannelMask::Left => out.push_str("Channel: L\n"),
+                ChannelMask::Right => out.push_str("Channel: R\n"),
+            }
+            *cur = mask;
+        }
+    };
+
     let mut idx = 1usize;
-    for node in &profile.graph.nodes {
+    for node_idx in profile.graph.active_reachable_indices() {
+        let node = &profile.graph.nodes[node_idx];
         if !node.enabled {
             continue;
         }
@@ -308,6 +357,7 @@ pub fn export_generic_filter_txt(profile: &Profile, sample_rate_hz: u32) -> Stri
                 subsonic_hp_hz,
                 subsonic_q,
             } => {
+                emit_channel(&mut out, ChannelMask::Stereo, &mut active_mask);
                 if let Ok(c) = crate::filter::design_linkwitz_transform(
                     *f0_hz,
                     *q0,
@@ -336,6 +386,7 @@ pub fn export_generic_filter_txt(profile: &Profile, sample_rate_hz: u32) -> Stri
                     if !b.enabled {
                         continue;
                     }
+                    emit_channel(&mut out, b.channel_mask, &mut active_mask);
                     let code = match b.filter_type {
                         FilterType::Peaking => "PK",
                         FilterType::LowShelf => "LSC",
@@ -416,5 +467,27 @@ Filter: ON PK Fc 60 Hz Gain 8 dB Q 0.5
         assert!(matches!(parsed.bands[0].filter_type, FilterType::RawIir(_)));
         assert!(matches!(parsed.bands[1].filter_type, FilterType::HighPass));
         assert!((parsed.bands[3].gain_db - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn channel_directives_roundtrip_left_right_and_stereo() {
+        let txt = "Preamp: -3.0 dB\nChannel: L\nFilter 1: ON PK Fc 120 Hz Gain -4.0 dB Q 2.0\nChannel: R\nFilter 2: ON PK Fc 240 Hz Gain -2.5 dB Q 1.8\nChannel: L R\nFilter 3: ON PK Fc 1000 Hz Gain 1.5 dB Q 1.0\n";
+        let parsed = parse_generic_filter_txt(txt, 48_000).unwrap();
+        assert_eq!(parsed.bands.len(), 3);
+        assert_eq!(parsed.bands[0].channel_mask, ChannelMask::Left);
+        assert_eq!(parsed.bands[1].channel_mask, ChannelMask::Right);
+        assert_eq!(parsed.bands[2].channel_mask, ChannelMask::Stereo);
+
+        let mut prof = Profile::factory_user_daily_monitor();
+        for n in &mut prof.graph.nodes {
+            if let NodeKind::CalibrationEq { bands, .. } = &mut n.kind {
+                *bands = parsed.bands.clone();
+            }
+        }
+        let exported = export_generic_filter_txt(&prof, 48_000);
+        let reparsed = parse_generic_filter_txt(&exported, 48_000).unwrap();
+        assert_eq!(reparsed.bands[0].channel_mask, ChannelMask::Left);
+        assert_eq!(reparsed.bands[1].channel_mask, ChannelMask::Right);
+        assert_eq!(reparsed.bands[2].channel_mask, ChannelMask::Stereo);
     }
 }

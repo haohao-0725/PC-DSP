@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use clap_sys::{
     audio_buffer::clap_audio_buffer,
@@ -386,13 +388,76 @@ static EMPTY_OUT_EVENTS: clap_output_events = clap_output_events {
     try_push: Some(empty_out_events_try_push),
 };
 
+/// Reference-counted loaded CLAP shared module ensuring `clap_entry.init()` is called once
+/// per binary path and `clap_entry.deinit()` runs ONLY after the last plugin instance is dropped.
+struct LoadedClapModule {
+    _library: Library,
+    entry: *const clap_plugin_entry,
+}
+
+unsafe impl Send for LoadedClapModule {}
+unsafe impl Sync for LoadedClapModule {}
+
+impl Drop for LoadedClapModule {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.entry.is_null() {
+                if let Some(deinit) = (*self.entry).deinit {
+                    deinit();
+                }
+            }
+        }
+    }
+}
+
+static CLAP_MODULE_REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<LoadedClapModule>>>> =
+    OnceLock::new();
+
+fn acquire_clap_module(bin: &Path) -> Result<Arc<LoadedClapModule>, AudioError> {
+    let reg = CLAP_MODULE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = reg
+        .lock()
+        .map_err(|_| AudioError::Plugin("CLAP 模組快取鎖異常".to_string()))?;
+    if let Some(weak) = guard.get(bin) {
+        if let Some(existing) = weak.upgrade() {
+            return Ok(existing);
+        }
+    }
+
+    let c_path = CString::new(bin.to_string_lossy().as_bytes())
+        .map_err(|_| AudioError::Plugin("CLAP 路徑無效".to_string()))?;
+
+    unsafe {
+        let lib = Library::new(bin)
+            .map_err(|e| AudioError::Plugin(format!("載入 CLAP 失敗：{e}")))?;
+        let entry_sym = lib
+            .get::<*const clap_plugin_entry>(b"clap_entry\0")
+            .map_err(|e| AudioError::Plugin(format!("找不到 clap_entry：{e}")))?;
+        let entry = *entry_sym;
+        if entry.is_null() {
+            return Err(AudioError::Plugin("clap_entry 為空".to_string()));
+        }
+        let init_fn = (*entry)
+            .init
+            .ok_or_else(|| AudioError::Plugin("clap_entry.init 缺失".to_string()))?;
+        if !init_fn(c_path.as_ptr()) {
+            return Err(AudioError::Plugin("clap_entry.init 失敗".to_string()));
+        }
+        let module = Arc::new(LoadedClapModule {
+            _library: lib,
+            entry,
+        });
+        guard.insert(bin.to_path_buf(), Arc::downgrade(&module));
+        Ok(module)
+    }
+}
+
 /// Active native CLAP plugin instance hosted directly inside `CompiledDspGraph`.
 ///
 /// Pre-allocates `f32` stereo I/O scratch buffers during creation so `process_block`
 /// performs ZERO heap allocations on the real-time audio callback thread.
 pub struct ClapPluginInstance {
-    _library: Library,
-    entry: *const clap_plugin_entry,
+    _module: Arc<LoadedClapModule>,
     _host: Box<clap_host>,
     plugin: *const clap_plugin,
     mix: f64,
@@ -416,36 +481,17 @@ impl ClapPluginInstance {
     ) -> Result<Self, AudioError> {
         let bin = resolve_binary_path(path)
             .ok_or_else(|| AudioError::Plugin(format!("找不到 CLAP 二進位檔：{}", path.display())))?;
-        let c_path = CString::new(bin.to_string_lossy().as_bytes())
-            .map_err(|_| AudioError::Plugin("CLAP 路徑無效".to_string()))?;
         let c_id = CString::new(plugin_id)
             .map_err(|_| AudioError::Plugin("CLAP plugin_id 無效".to_string()))?;
+        let module = acquire_clap_module(&bin)?;
+        let entry = module.entry;
 
         unsafe {
-            let lib = Library::new(&bin)
-                .map_err(|e| AudioError::Plugin(format!("載入 CLAP 失敗：{e}")))?;
-            let entry_sym = lib
-                .get::<*const clap_plugin_entry>(b"clap_entry\0")
-                .map_err(|e| AudioError::Plugin(format!("找不到 clap_entry：{e}")))?;
-            let entry = *entry_sym;
-            if entry.is_null() {
-                return Err(AudioError::Plugin("clap_entry 為空".to_string()));
-            }
-            let init_fn = (*entry)
-                .init
-                .ok_or_else(|| AudioError::Plugin("clap_entry.init 缺失".to_string()))?;
-            if !init_fn(c_path.as_ptr()) {
-                return Err(AudioError::Plugin("clap_entry.init 失敗".to_string()));
-            }
-
             let get_factory = (*entry)
                 .get_factory
                 .ok_or_else(|| AudioError::Plugin("get_factory 缺失".to_string()))?;
             let fac_ptr = get_factory(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
             if fac_ptr.is_null() {
-                if let Some(d) = (*entry).deinit {
-                    d();
-                }
                 return Err(AudioError::Plugin("CLAP factory 不存在".to_string()));
             }
 
@@ -455,7 +501,7 @@ impl ClapPluginInstance {
                 name: c"PC-DSP".as_ptr(),
                 vendor: c"PC-DSP".as_ptr(),
                 url: c"https://github.com/pc-dsp".as_ptr(),
-                version: c"1.0.0".as_ptr(),
+                version: c"1.1.5".as_ptr(),
                 get_extension: Some(host_get_extension),
                 request_restart: Some(host_noop),
                 request_process: Some(host_noop),
@@ -467,9 +513,6 @@ impl ClapPluginInstance {
                 .ok_or_else(|| AudioError::Plugin("create_plugin 缺失".to_string()))?;
             let plugin = create_fn(fac_ptr, &*host, c_id.as_ptr());
             if plugin.is_null() {
-                if let Some(d) = (*entry).deinit {
-                    d();
-                }
                 return Err(AudioError::Plugin(format!(
                     "建立 CLAP 外掛實體失敗：{plugin_id}"
                 )));
@@ -480,9 +523,6 @@ impl ClapPluginInstance {
                     if let Some(destroy) = (*plugin).destroy {
                         destroy(plugin);
                     }
-                    if let Some(d) = (*entry).deinit {
-                        d();
-                    }
                     return Err(AudioError::Plugin("CLAP plugin.init() 失敗".to_string()));
                 }
             }
@@ -492,9 +532,6 @@ impl ClapPluginInstance {
                 if !activate(plugin, sample_rate_hz, 1, max_f as u32) {
                     if let Some(destroy) = (*plugin).destroy {
                         destroy(plugin);
-                    }
-                    if let Some(d) = (*entry).deinit {
-                        d();
                     }
                     return Err(AudioError::Plugin("CLAP plugin.activate() 失敗".to_string()));
                 }
@@ -515,8 +552,7 @@ impl ClapPluginInstance {
             }
 
             Ok(Self {
-                _library: lib,
-                entry,
+                _module: module,
                 _host: host,
                 plugin,
                 mix: mix.clamp(0.0, 1.0),
@@ -622,11 +658,6 @@ impl Drop for ClapPluginInstance {
                 }
                 if let Some(destroy) = (*self.plugin).destroy {
                     destroy(self.plugin);
-                }
-            }
-            if !self.entry.is_null() {
-                if let Some(deinit) = (*self.entry).deinit {
-                    deinit();
                 }
             }
         }

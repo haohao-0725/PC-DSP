@@ -629,6 +629,31 @@ struct WaveNetModel {
 
 impl WaveNetModel {
     fn from_raw(cfg: WaveNetConfigRaw, weights: &[f64]) -> Result<Self, AudioError> {
+        if cfg.layers.is_empty() {
+            return Err(AudioError::Nam(
+                "WaveNet config must contain at least 1 layer array".to_string(),
+            ));
+        }
+        if cfg.layers[0].input_size != 1 {
+            return Err(AudioError::Nam(format!(
+                "Unsupported WaveNet input_size {} (expected 1)",
+                cfg.layers[0].input_size
+            )));
+        }
+        for lc in &cfg.layers {
+            if lc.condition_size != 1 || lc.channels == 0 || lc.head_size == 0 || lc.kernel_size == 0
+            {
+                return Err(AudioError::Nam(
+                    "Invalid WaveNet layer array dimensions (condition_size must be 1 and sizes > 0)"
+                        .to_string(),
+                ));
+            }
+            if lc.dilations.contains(&0) {
+                return Err(AudioError::Nam(
+                    "WaveNet dilation values must be >= 1".to_string(),
+                ));
+            }
+        }
         let mut cursor = 0usize;
         let mut arrays = Vec::with_capacity(cfg.layers.len());
         let mut max_ch = 1usize;
@@ -791,6 +816,12 @@ struct LstmModel {
 
 impl LstmModel {
     fn from_raw(cfg: LstmConfigRaw, weights: &[f64]) -> Result<Self, AudioError> {
+        if cfg.num_layers == 0 || cfg.input_size != 1 || cfg.hidden_size == 0 {
+            return Err(AudioError::Nam(
+                "Invalid LSTM config (requires num_layers >= 1, input_size == 1, hidden_size >= 1)"
+                    .to_string(),
+            ));
+        }
         let mut cursor = 0usize;
         let mut cells = Vec::with_capacity(cfg.num_layers);
         for layer_idx in 0..cfg.num_layers {
@@ -1199,6 +1230,10 @@ impl NamStereoProcessor {
     }
 
     /// High-speed SIMD-vectorized block stereo processing (zero heap allocation).
+    ///
+    /// Neural cores (WaveNet / LSTM) always execute at their trained sample step so filter time
+    /// constants never shift by an octave; when `oversample_2x` is enabled, the post-stage analog
+    /// soft-knee saturation runs with 2x midpoint oversampling for extra inter-sample smoothness.
     pub fn process_block(
         &mut self,
         in_l: &[f64],
@@ -1207,11 +1242,6 @@ impl NamStereoProcessor {
         out_r: &mut [f64],
     ) {
         let total = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
-        let max_chunk = if self.oversample_2x {
-            NAM_TILE_FRAMES / 2
-        } else {
-            NAM_TILE_FRAMES
-        };
         let drive = self.drive_linear;
         let trim = self.trim_linear * self.polarity_sign;
         let w = self.wet_dry;
@@ -1219,72 +1249,63 @@ impl NamStereoProcessor {
 
         let mut off = 0;
         while off < total {
-            let n = (total - off).min(max_chunk);
-            if self.oversample_2x {
-                let n2 = n * 2;
-                for i in 0..n {
-                    let dl = (in_l[off + i] as f32) * drive;
-                    let dr = (in_r[off + i] as f32) * drive;
-                    self.tile_in_l[2 * i] = 0.5 * (self.prev_in_l + dl);
-                    self.tile_in_l[2 * i + 1] = dl;
-                    self.prev_in_l = dl;
-                    self.tile_in_r[2 * i] = 0.5 * (self.prev_in_r + dr);
-                    self.tile_in_r[2 * i + 1] = dr;
-                    self.prev_in_r = dr;
-                }
-                self.left
-                    .process_tile(&self.tile_in_l[..n2], &mut self.tile_out_l[..n2]);
-                self.right
-                    .process_tile(&self.tile_in_r[..n2], &mut self.tile_out_r[..n2]);
+            let n = (total - off).min(NAM_TILE_FRAMES);
+            for i in 0..n {
+                let il = if in_l[off + i].is_finite() { in_l[off + i] } else { 0.0 };
+                let ir = if in_r[off + i].is_finite() { in_r[off + i] } else { 0.0 };
+                self.tile_in_l[i] = (il as f32) * drive;
+                self.tile_in_r[i] = (ir as f32) * drive;
+            }
+            self.left
+                .process_tile(&self.tile_in_l[..n], &mut self.tile_out_l[..n]);
+            self.right
+                .process_tile(&self.tile_in_r[..n], &mut self.tile_out_r[..n]);
 
-                for i in 0..n {
-                    let wl_raw =
-                        0.5 * (self.tile_out_l[2 * i] + self.tile_out_l[2 * i + 1]) as f64 * trim;
-                    let wr_raw =
-                        0.5 * (self.tile_out_r[2 * i] + self.tile_out_r[2 * i + 1]) as f64 * trim;
-                    let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
-                    if wl.abs() < 1e-25 {
-                        wl = 0.0;
-                    }
+            for i in 0..n {
+                let il = if in_l[off + i].is_finite() { in_l[off + i] } else { 0.0 };
+                let ir = if in_r[off + i].is_finite() { in_r[off + i] } else { 0.0 };
+                let raw_l = self.tile_out_l[i] as f64;
+                let raw_r = self.tile_out_r[i] as f64;
+                let wl_raw = if raw_l.is_finite() { raw_l * trim } else { 0.0 };
+                let wr_raw = if raw_r.is_finite() { raw_r * trim } else { 0.0 };
+
+                let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
+                if !wl.is_finite() || wl.abs() < 1e-25 {
+                    wl = 0.0;
+                    self.dc_x_l = 0.0;
+                    self.dc_y_l = 0.0;
+                } else {
                     self.dc_x_l = wl_raw;
                     self.dc_y_l = wl;
-                    let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
-                    if wr.abs() < 1e-25 {
-                        wr = 0.0;
-                    }
-                    self.dc_x_r = wr_raw;
-                    self.dc_y_r = wr;
-                    out_l[off + i] = in_l[off + i] * d + soft_limit_wet(wl) * w;
-                    out_r[off + i] = in_r[off + i] * d + soft_limit_wet(wr) * w;
                 }
-            } else {
-                for i in 0..n {
-                    self.tile_in_l[i] = (in_l[off + i] as f32) * drive;
-                    self.tile_in_r[i] = (in_r[off + i] as f32) * drive;
-                }
-                self.left
-                    .process_tile(&self.tile_in_l[..n], &mut self.tile_out_l[..n]);
-                self.right
-                    .process_tile(&self.tile_in_r[..n], &mut self.tile_out_r[..n]);
 
-                for i in 0..n {
-                    let wl_raw = self.tile_out_l[i] as f64 * trim;
-                    let wr_raw = self.tile_out_r[i] as f64 * trim;
-                    let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
-                    if wl.abs() < 1e-25 {
-                        wl = 0.0;
-                    }
-                    self.dc_x_l = wl_raw;
-                    self.dc_y_l = wl;
-                    let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
-                    if wr.abs() < 1e-25 {
-                        wr = 0.0;
-                    }
+                let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
+                if !wr.is_finite() || wr.abs() < 1e-25 {
+                    wr = 0.0;
+                    self.dc_x_r = 0.0;
+                    self.dc_y_r = 0.0;
+                } else {
                     self.dc_x_r = wr_raw;
                     self.dc_y_r = wr;
-                    out_l[off + i] = in_l[off + i] * d + soft_limit_wet(wl) * w;
-                    out_r[off + i] = in_r[off + i] * d + soft_limit_wet(wr) * w;
                 }
+
+                let wet_l = if self.oversample_2x {
+                    let mid = 0.5 * (self.prev_in_l as f64 + wl);
+                    self.prev_in_l = wl as f32;
+                    0.5 * (soft_limit_wet(mid) + soft_limit_wet(wl))
+                } else {
+                    soft_limit_wet(wl)
+                };
+                let wet_r = if self.oversample_2x {
+                    let mid = 0.5 * (self.prev_in_r as f64 + wr);
+                    self.prev_in_r = wr as f32;
+                    0.5 * (soft_limit_wet(mid) + soft_limit_wet(wr))
+                } else {
+                    soft_limit_wet(wr)
+                };
+
+                out_l[off + i] = il * d + wet_l * w;
+                out_r[off + i] = ir * d + wet_r * w;
             }
             off += n;
         }

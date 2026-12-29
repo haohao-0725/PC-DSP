@@ -47,18 +47,31 @@ impl BiquadCoeffs {
         a1: f64,
         a2: f64,
     ) -> Result<Self, CoreError> {
-        if a0.abs() < 1e-18 || !a0.is_finite() {
+        if !b0.is_finite()
+            || !b1.is_finite()
+            || !b2.is_finite()
+            || !a0.is_finite()
+            || !a1.is_finite()
+            || !a2.is_finite()
+            || a0.abs() < 1e-18
+        {
             return Err(CoreError::InvalidParameter(
-                "biquad a0 must be finite and non-zero".to_string(),
+                "biquad coefficients must be finite and a0 must be non-zero".to_string(),
             ));
         }
-        Ok(Self {
+        let coeffs = Self {
             b0: b0 / a0,
             b1: b1 / a0,
             b2: b2 / a0,
             a1: a1 / a0,
             a2: a2 / a0,
-        })
+        };
+        if !coeffs.is_stable() {
+            return Err(CoreError::InvalidParameter(
+                "biquad poles lie outside the unit circle (unstable IIR filter)".to_string(),
+            ));
+        }
+        Ok(coeffs)
     }
 
     /// Verify all poles lie strictly inside the unit circle (BIBO stability).
@@ -123,14 +136,19 @@ impl BiquadState {
 
     #[inline]
     pub fn process(&mut self, input: f64, c: &BiquadCoeffs) -> f64 {
-        let y = c.b0 * input + self.z1;
-        self.z1 = c.b1 * input - c.a1 * y + self.z2;
-        self.z2 = c.b2 * input - c.a2 * y;
-        // Flush denormals to zero for real-time CPU predictability.
-        if self.z1.abs() < 1e-30 {
+        let x = if input.is_finite() { input } else { 0.0 };
+        let y = c.b0 * x + self.z1;
+        if !y.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        // Flush denormals & guard against non-finite state drift for real-time safety.
+        if !self.z1.is_finite() || self.z1.abs() < 1e-30 {
             self.z1 = 0.0;
         }
-        if self.z2.abs() < 1e-30 {
+        if !self.z2.is_finite() || self.z2.abs() < 1e-30 {
             self.z2 = 0.0;
         }
         y
@@ -280,15 +298,26 @@ pub fn design_linkwitz_transform(
     qp: f64,
     sample_rate_hz: f64,
 ) -> Result<BiquadCoeffs, CoreError> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 1000.0 {
+        return Err(CoreError::InvalidParameter(
+            "sample_rate_hz must be finite and > 1000 Hz".to_string(),
+        ));
+    }
     let nyq = sample_rate_hz * 0.495;
-    if f0_hz <= 1.0 || fp_hz <= 1.0 || f0_hz >= nyq || fp_hz >= nyq {
+    if !f0_hz.is_finite()
+        || !fp_hz.is_finite()
+        || f0_hz <= 1.0
+        || fp_hz <= 1.0
+        || f0_hz >= nyq
+        || fp_hz >= nyq
+    {
         return Err(CoreError::InvalidParameter(format!(
-            "Linkwitz Transform frequencies must be within (1, {nyq:.1}) Hz"
+            "Linkwitz Transform frequencies must be finite and within (1, {nyq:.1}) Hz"
         )));
     }
-    if q0 <= 0.05 || qp <= 0.05 {
+    if !q0.is_finite() || !qp.is_finite() || q0 <= 0.05 || qp <= 0.05 {
         return Err(CoreError::InvalidParameter(
-            "Linkwitz Transform Q values must be > 0.05".to_string(),
+            "Linkwitz Transform Q values must be finite and > 0.05".to_string(),
         ));
     }
 
@@ -315,9 +344,9 @@ pub fn design_rbj(
     q: f64,
     sample_rate_hz: f64,
 ) -> Result<BiquadCoeffs, CoreError> {
-    if sample_rate_hz <= 1000.0 {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 1000.0 {
         return Err(CoreError::InvalidParameter(
-            "sample_rate_hz must be > 1000 Hz".to_string(),
+            "sample_rate_hz must be finite and > 1000 Hz".to_string(),
         ));
     }
     match filter_type {
@@ -327,17 +356,30 @@ pub fn design_rbj(
             fp_hz,
             qp,
         } => return design_linkwitz_transform(f0_hz, q0, fp_hz, qp, sample_rate_hz),
-        FilterType::RawIir(c) => return Ok(c),
+        FilterType::RawIir(c) => {
+            if !c.is_stable() {
+                return Err(CoreError::InvalidParameter(
+                    "RawIir coefficients are non-finite or unstable".to_string(),
+                ));
+            }
+            return Ok(c);
+        }
         _ => {}
     }
 
+    if !freq_hz.is_finite() || !gain_db.is_finite() || !q.is_finite() {
+        return Err(CoreError::InvalidParameter(
+            "filter freq_hz, gain_db, and q must be finite".to_string(),
+        ));
+    }
     let fc = freq_hz.clamp(1.0, sample_rate_hz * 0.495);
     let q_safe = q.clamp(0.05, 50.0);
+    let gain_safe = gain_db.clamp(-60.0, 60.0);
     let w0 = 2.0 * PI * fc / sample_rate_hz;
     let cos_w0 = w0.cos();
     let sin_w0 = w0.sin();
     let alpha = sin_w0 / (2.0 * q_safe);
-    let a_lin = 10.0_f64.powf(gain_db / 40.0);
+    let a_lin = 10.0_f64.powf(gain_safe / 40.0);
 
     let (b0, b1, b2, a0, a1, a2) = match filter_type {
         FilterType::Peaking => {
@@ -512,9 +554,23 @@ pub fn design_filter(
     sample_rate_hz: f64,
     topology: BiquadTopology,
 ) -> Result<BiquadCoeffs, CoreError> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 1000.0 {
+        return Err(CoreError::InvalidParameter(
+            "sample_rate_hz must be finite and > 1000 Hz".to_string(),
+        ));
+    }
+    if !matches!(
+        filter_type,
+        FilterType::LinkwitzTransform { .. } | FilterType::RawIir(_)
+    ) && (!freq_hz.is_finite() || !gain_db.is_finite() || !q.is_finite())
+    {
+        return Err(CoreError::InvalidParameter(
+            "filter freq_hz, gain_db, and q must be finite".to_string(),
+        ));
+    }
     match (topology, filter_type) {
         (BiquadTopology::AnalogMatched, FilterType::Peaking) => {
-            design_vicanek_peaking(freq_hz, gain_db, q, sample_rate_hz)
+            design_vicanek_peaking(freq_hz, gain_db.clamp(-60.0, 60.0), q, sample_rate_hz)
         }
         _ => design_rbj(filter_type, freq_hz, gain_db, q, sample_rate_hz),
     }
@@ -946,5 +1002,21 @@ mod tests {
                 "FFT vs analytical mismatch at {f:.1} Hz: fft={fft_db:.4}, ana={ana_db:.4}"
             );
         }
+    }
+
+    #[test]
+    fn filter_design_rejects_nan_and_unstable_raw_iir_and_recovers_from_nan_input() {
+        assert!(design_filter(FilterType::Peaking, f64::NAN, 3.0, 1.0, 48_000.0, BiquadTopology::AnalogMatched).is_err());
+        assert!(design_linkwitz_transform(f64::NAN, 0.7, 40.0, 0.7, 48_000.0).is_err());
+        let unstable = BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: -2.5, a2: 1.5 };
+        assert!(!unstable.is_stable());
+        assert!(design_filter(FilterType::RawIir(unstable), 100.0, 0.0, 0.7, 48_000.0, BiquadTopology::StandardRbj).is_err());
+
+        let safe = design_filter(FilterType::Peaking, 1000.0, 3.0, 1.0, 48_000.0, BiquadTopology::StandardRbj).unwrap();
+        let mut st = BiquadState::default();
+        let y0 = st.process(f64::NAN, &safe);
+        assert!(y0.is_finite());
+        let y1 = st.process(0.5, &safe);
+        assert!(y1.is_finite() && y1.abs() > 0.1);
     }
 }

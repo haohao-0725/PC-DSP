@@ -6,6 +6,7 @@ import type {
   BootstrapPayload,
   BundledNamModel,
   CalibrationVerifyPayload,
+  DeleteProfileResponse,
   FrequencyResponse,
   GeneratorConfig,
   LoadedFirWav,
@@ -15,11 +16,13 @@ import type {
   PluginScanReport,
   Profile,
   ProfileCurveAnalysis,
+  ProfileMutationResponse,
   ProfileSwitchResponse,
   RoutingConfig,
   RoutingStatus,
   SmoothingMode,
   SweepCaptureRequest,
+  SwitchGuardDecision,
   TelemetrySnapshot,
   TransferFunctionResult,
 } from './types';
@@ -39,13 +42,13 @@ export const api = {
     name: string,
     outputGroup: OutputGroup,
     template: 'daily_monitor' | 'clean' | 'diy_speaker' | 'headphones' | 'tube_nam',
-  ) => invoke<Profile>('create_profile', { name, outputGroup, template }),
+  ) => invoke<ProfileMutationResponse>('create_profile', { name, outputGroup, template }),
   renameProfile: (profileId: string, newName: string, outputGroup?: OutputGroup) =>
     invoke<Profile>('rename_profile', { profileId, newName, outputGroup: outputGroup ?? null }),
   listBundledNams: () => invoke<BundledNamModel[]>('list_bundled_nams'),
   duplicateProfile: (profileId: string, newName: string) =>
     invoke<Profile>('duplicate_profile', { profileId, newName }),
-  deleteProfile: (profileId: string) => invoke<string>('delete_profile', { profileId }),
+  deleteProfile: (profileId: string) => invoke<DeleteProfileResponse>('delete_profile', { profileId }),
   evalProfileAnalysis: (profile: Profile, sampleRateHz?: number) =>
     invoke<ProfileCurveAnalysis>('eval_profile_analysis', { profile, sampleRateHz }),
   importFilterTxt: (filePath: string, targetLayer: 'calibration' | 'tone') =>
@@ -53,7 +56,8 @@ export const api = {
   exportFilterTxt: (filePath: string) => invoke<string>('export_filter_txt', { filePath }),
   exportProfilePcdsp: (filePath: string, profileId?: string) =>
     invoke<string>('export_profile_pcdsp', { profileId: profileId ?? null, filePath }),
-  importProfilePcdsp: (filePath: string) => invoke<Profile>('import_profile_pcdsp', { filePath }),
+  importProfilePcdsp: (filePath: string) =>
+    invoke<ProfileMutationResponse>('import_profile_pcdsp', { filePath }),
   loadMicCalibration: (filePath: string) =>
     invoke<{ name: string; sensitivityDbAt1k: number | null; freqsHz: number[]; deviationDb: number[] }>(
       'load_mic_calibration',
@@ -61,7 +65,8 @@ export const api = {
     ),
   setMasterGainDb: (gainDb: number) => invoke<void>('set_master_gain_db', { gainDb }),
   setMuted: (muted: boolean) => invoke<void>('set_muted', { muted }),
-  setGlobalBypass: (bypass: boolean) => invoke<void>('set_global_bypass', { bypass }),
+  setGlobalBypass: (bypass: boolean) =>
+    invoke<SwitchGuardDecision>('set_global_bypass', { bypass }),
   updateGenerator: (config: GeneratorConfig) => invoke<void>('update_generator', { config }),
   updateTrayPreference: (minimizeToTrayOnClose: boolean) =>
     invoke<void>('update_tray_preference', { minimizeToTrayOnClose }),

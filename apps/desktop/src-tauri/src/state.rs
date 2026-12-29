@@ -1,4 +1,6 @@
-use std::sync::Mutex;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use pcdsp_audio::generator::GeneratorConfig;
 use pcdsp_audio::measurement::MeasurementCaptureResult;
@@ -38,25 +40,35 @@ impl AppStateInner {
     }
 }
 
-pub struct AppState(pub Mutex<AppStateInner>);
+pub struct AppState(pub Arc<Mutex<AppStateInner>>);
 
 impl AppState {
     pub fn new() -> Self {
         let workspace = load_workspace();
+        // Automatically reload previously configured Dayton EMM-6 / UMIK-1 calibration file on startup
+        let active_mic_cal = workspace.last_mic_cal_path.as_deref().and_then(|p| {
+            let raw = fs::read_to_string(p).ok()?;
+            let name = Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mic.cal")
+                .to_string();
+            MicCalibration::parse_str(name, &raw).ok()
+        });
         let mut inner = AppStateInner {
             workspace,
             engine: LiveRoutingEngine::new(),
             global_bypass: false,
             muted: false,
             generator: GeneratorConfig::default(),
-            active_mic_cal: None,
+            active_mic_cal,
             last_before_capture: None,
             sync_revision: 0,
             last_guard_decision: None,
         };
         inner.engine.set_master_gain_db(inner.workspace.master_gain_db);
         inner.sync_active_profile_file();
-        Self(Mutex::new(inner))
+        Self(Arc::new(Mutex::new(inner)))
     }
 }
 

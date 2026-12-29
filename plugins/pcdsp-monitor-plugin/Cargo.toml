@@ -13,5 +13,6 @@ crate-type = ["cdylib", "lib"]
 clap-sys.workspace = true
 pcdsp-audio.workspace = true
 pcdsp-core.workspace = true
+ringbuf.workspace = true
 serde.workspace = true
 serde_json.workspace = true

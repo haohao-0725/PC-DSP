@@ -9,6 +9,7 @@ import type {
   PluginScanReport,
   TelemetrySnapshot,
 } from '../lib/types';
+import { useCanvasResize } from '../lib/useCanvasResize';
 import { StudioKnob } from './StudioKnob';
 
 // =========================================================================
@@ -25,6 +26,7 @@ export function CompressorVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'compressor' }>) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -96,8 +98,9 @@ export function CompressorVisualEditor({
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Matches Rust `StudioCompressor::new` exact formula: ((-threshold_db) * (1 - 1/ratio) * 0.35).clamp(0, 12)
     const autoGain = kind.autoMakeup
-      ? -kind.thresholdDb * (1 - 1 / Math.max(1, kind.ratio)) * 0.45
+      ? Math.min(12, Math.max(0, -kind.thresholdDb * (1 - 1 / Math.max(1, kind.ratio)) * 0.35))
       : 0;
     const totalMakeup = kind.makeupDb + autoGain;
 
@@ -160,7 +163,7 @@ export function CompressorVisualEditor({
     }
     ctx.restore();
     ctx.restore();
-  }, [kind, telemetry.inputPeakLDb, telemetry.inputPeakRDb]);
+  }, [kind, telemetry.inputPeakLDb, telemetry.inputPeakRDb, resizeTick]);
 
   const grPct = Math.min(100, (Math.abs(telemetry.compGrDb) / 24) * 100);
 
@@ -308,6 +311,7 @@ export function LimiterVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'truePeakLimiter' }>) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -403,7 +407,7 @@ export function LimiterVisualEditor({
     }
 
     ctx.restore();
-  }, [kind.ceilingDbtp, telemetry.truePeakDbtp]);
+  }, [kind.ceilingDbtp, telemetry.truePeakDbtp, resizeTick]);
 
   const grPct = Math.min(100, (Math.abs(telemetry.limiterGrDb) / 18) * 100);
 
@@ -499,6 +503,7 @@ export function LinkwitzTransformVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'linkwitzTransform' }>) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -610,7 +615,7 @@ export function LinkwitzTransformVisualEditor({
     );
 
     ctx.restore();
-  }, [kind]);
+  }, [kind, resizeTick]);
 
   return (
     <div className="space-y-3">
@@ -876,7 +881,7 @@ export function NamTubeVisualEditor({
                       : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#737c8a]'
                   }`}
                 >
-                  {os === 1 ? '1x（最省 CPU）' : '2x 抗混疊'}
+                  {os === 1 ? '1x（原生取樣）' : '2x 輸出抗混疊'}
                 </button>
               ))}
             </div>
@@ -899,6 +904,7 @@ export function CrossoverVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'crossoverSplit' }>) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -998,7 +1004,7 @@ export function CrossoverVisualEditor({
     ctx.stroke();
 
     ctx.restore();
-  }, [kind]);
+  }, [kind, resizeTick]);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,42%)_1fr] gap-5 items-center">
@@ -1198,6 +1204,7 @@ export function FirConvolverVisualEditor({
   onLoadWav: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1242,7 +1249,7 @@ export function FirConvolverVisualEditor({
       ctx.stroke();
     }
     ctx.restore();
-  }, [kind.tapsL]);
+  }, [kind.tapsL, resizeTick]);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,42%)_1fr] gap-5 items-center">

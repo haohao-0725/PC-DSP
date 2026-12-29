@@ -5,10 +5,15 @@
 //! `CompiledDspGraph` calibration/LT/PEQ/Limiter chain, and automatically bypasses during
 //! DAW offline render (`CLAP_RENDER_OFFLINE`) so room calibration is never printed into bounces.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
 
 use clap_sys::{
     entry::clap_plugin_entry,
@@ -29,7 +34,9 @@ use clap_sys::{
     version::CLAP_VERSION,
 };
 use pcdsp_audio::dsp::CompiledDspGraph;
-use pcdsp_core::model::Profile;
+use pcdsp_core::{db_to_linear, model::Profile};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -68,36 +75,151 @@ fn active_profile_sync_path() -> PathBuf {
         .join("active-profile.json")
 }
 
-struct MonitorPluginInstance {
+struct ActiveGraphPayload {
+    graph: Box<CompiledDspGraph>,
+    output_trim_linear: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SendHostPtr(*const clap_host);
+unsafe impl Send for SendHostPtr {}
+unsafe impl Sync for SendHostPtr {}
+
+impl SendHostPtr {
+    #[inline]
+    fn as_ptr(self) -> *const clap_host {
+        self.0
+    }
+}
+
+/// State touched ONLY from the DAW main thread (activate / on_main_thread / deactivate / destroy).
+struct MainThreadState {
     sample_rate_hz: f64,
     max_frames: usize,
-    compiled: Option<CompiledDspGraph>,
-    global_bypass: bool,
-    offline_render_bypass: bool,
     last_revision: u64,
+    has_loaded: bool,
+    to_audio: HeapProd<ActiveGraphPayload>,
+    from_audio_gc: HeapCons<Box<CompiledDspGraph>>,
+    watcher_stop: Option<Arc<AtomicBool>>,
+    watcher_thread: Option<JoinHandle<()>>,
+}
+
+/// State touched EXCLUSIVELY by the DAW real-time audio thread (`plugin_process`) while activated,
+/// and only resized on the main thread during `plugin_activate` (when processing is stopped per CLAP spec).
+struct AudioThreadState {
+    compiled: Option<Box<CompiledDspGraph>>,
+    output_trim_linear: f64,
+    from_main: HeapCons<ActiveGraphPayload>,
+    to_main_gc: HeapProd<Box<CompiledDspGraph>>,
     in_l: Vec<f64>,
     in_r: Vec<f64>,
     out_l: Vec<f64>,
     out_r: Vec<f64>,
 }
 
+struct MonitorPluginInstance {
+    host: SendHostPtr,
+    global_bypass: AtomicBool,
+    offline_render_bypass: AtomicBool,
+    latency_frames: AtomicU32,
+    pending_reload: Arc<AtomicBool>,
+    main_state: Mutex<MainThreadState>,
+    audio_state: UnsafeCell<AudioThreadState>,
+}
+
+// Safety: Main thread only accesses `main_state` and atomics during processing; audio thread
+// exclusively accesses `audio_state` and atomics; graph ownership moves lock-free via SPSC queues.
+unsafe impl Sync for MonitorPluginInstance {}
+
 impl MonitorPluginInstance {
-    fn new() -> Self {
+    fn new(host: *const clap_host) -> Self {
+        let (to_audio, from_main) = HeapRb::<ActiveGraphPayload>::new(32).split();
+        let (to_main_gc, from_audio_gc) = HeapRb::<Box<CompiledDspGraph>>::new(64).split();
         Self {
-            sample_rate_hz: 48_000.0,
-            max_frames: 1024,
-            compiled: None,
-            global_bypass: false,
-            offline_render_bypass: false,
-            last_revision: 0,
-            in_l: Vec::new(),
-            in_r: Vec::new(),
-            out_l: Vec::new(),
-            out_r: Vec::new(),
+            host: SendHostPtr(host),
+            global_bypass: AtomicBool::new(false),
+            offline_render_bypass: AtomicBool::new(false),
+            latency_frames: AtomicU32::new(0),
+            pending_reload: Arc::new(AtomicBool::new(false)),
+            main_state: Mutex::new(MainThreadState {
+                sample_rate_hz: 48_000.0,
+                max_frames: 1024,
+                last_revision: 0,
+                has_loaded: false,
+                to_audio,
+                from_audio_gc,
+                watcher_stop: None,
+                watcher_thread: None,
+            }),
+            audio_state: UnsafeCell::new(AudioThreadState {
+                compiled: None,
+                output_trim_linear: 1.0,
+                from_main,
+                to_main_gc,
+                in_l: Vec::new(),
+                in_r: Vec::new(),
+                out_l: Vec::new(),
+                out_r: Vec::new(),
+            }),
         }
     }
 
-    fn reload_active_profile(&mut self) {
+    fn stop_watcher(&self) {
+        if let Ok(mut ms) = self.main_state.lock() {
+            if let Some(flag) = ms.watcher_stop.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(jh) = ms.watcher_thread.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    fn start_watcher(&self) {
+        self.stop_watcher();
+        let host = self.host;
+        if host.0.is_null() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pending_bg = Arc::clone(&self.pending_reload);
+        let jh = thread::spawn(move || {
+            let path = active_profile_sync_path();
+            let mut last_mtime: Option<SystemTime> = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            while !stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(300));
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cur = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let need_retry = pending_bg.load(Ordering::Acquire);
+                if cur != last_mtime || need_retry {
+                    last_mtime = cur;
+                    unsafe {
+                        let ptr = host.as_ptr();
+                        if let Some(req_cb) = (*ptr).request_callback {
+                            req_cb(ptr);
+                        }
+                    }
+                }
+            }
+        });
+        if let Ok(mut ms) = self.main_state.lock() {
+            ms.watcher_stop = Some(stop);
+            ms.watcher_thread = Some(jh);
+        }
+    }
+
+    fn reload_active_profile(&self) {
+        let Ok(mut ms) = self.main_state.lock() else {
+            return;
+        };
+        // Reclaim any graphs retired by the audio thread cleanly on the main thread
+        while let Some(old_graph) = ms.from_audio_gc.try_pop() {
+            drop(old_graph);
+        }
+
         let path = active_profile_sync_path();
         let (profile, bypass, rev) = match fs::read_to_string(&path)
             .ok()
@@ -106,18 +228,49 @@ impl MonitorPluginInstance {
             Some(sync) => (sync.profile, sync.global_bypass, sync.revision),
             None => (Profile::factory_bypass(), false, 0),
         };
-        if self.compiled.is_some() && self.last_revision == rev && self.global_bypass == bypass {
+        let prev_bypass = self.global_bypass.load(Ordering::Relaxed);
+        if ms.has_loaded
+            && ms.last_revision == rev
+            && prev_bypass == bypass
+            && !self.pending_reload.load(Ordering::Acquire)
+        {
             return;
         }
-        self.global_bypass = bypass;
-        self.last_revision = rev;
-        self.compiled = CompiledDspGraph::compile(
+        self.global_bypass.store(bypass, Ordering::Release);
+
+        // If the SPSC queue is full (DAW stopped), defer without advancing `last_revision` so
+        // the watcher retries automatically once audio playback drains the queue!
+        if ms.to_audio.is_full() {
+            self.pending_reload.store(true, Ordering::Release);
+            return;
+        }
+
+        if let Ok(compiled) = CompiledDspGraph::compile(
             &profile.graph,
-            self.sample_rate_hz,
+            ms.sample_rate_hz,
             profile.guardrails.auto_headroom_margin_db,
-            self.max_frames,
-        )
-        .ok();
+            ms.max_frames,
+        ) {
+            let lat = compiled.latency_frames() as u32;
+            let payload = ActiveGraphPayload {
+                graph: Box::new(compiled),
+                output_trim_linear: db_to_linear(profile.output_trim_db),
+            };
+            if ms.to_audio.try_push(payload).is_ok() {
+                self.latency_frames.store(lat, Ordering::Release);
+                ms.last_revision = rev;
+                ms.has_loaded = true;
+                self.pending_reload.store(false, Ordering::Release);
+            } else {
+                self.pending_reload.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for MonitorPluginInstance {
+    fn drop(&mut self) {
+        self.stop_watcher();
     }
 }
 
@@ -146,7 +299,7 @@ static PLUGIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     url: c"https://github.com/haohao-0725/PC-DSP".as_ptr(),
     manual_url: c"https://github.com/haohao-0725/PC-DSP".as_ptr(),
     support_url: c"https://github.com/haohao-0725/PC-DSP/issues".as_ptr(),
-    version: c"1.1.4".as_ptr(),
+    version: c"1.1.5".as_ptr(),
     description: c"64-bit room/headphone calibration monitor bridge synced with PC-DSP (auto-bypass on offline render)".as_ptr(),
     features: FEATURES.0.as_ptr(),
 };
@@ -188,7 +341,7 @@ unsafe extern "C" fn latency_get(plugin: *const clap_plugin) -> u32 {
         return 0;
     }
     let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
-    inst.compiled.as_ref().map(|c| c.latency_frames() as u32).unwrap_or(0)
+    inst.latency_frames.load(Ordering::Acquire)
 }
 
 static LATENCY_EXT: clap_plugin_latency = clap_plugin_latency {
@@ -206,9 +359,10 @@ unsafe extern "C" fn render_set(
     if plugin.is_null() || (*plugin).plugin_data.is_null() {
         return false;
     }
-    let inst = &mut *((*plugin).plugin_data as *mut MonitorPluginInstance);
-    // Automatically bypass room calibration during DAW offline export / bounce!
-    inst.offline_render_bypass = mode == CLAP_RENDER_OFFLINE;
+    let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
+    // Automatically bypass room calibration during DAW offline export / bounce (atomic, zero race!)
+    inst.offline_render_bypass
+        .store(mode == CLAP_RENDER_OFFLINE, Ordering::Release);
     true
 }
 
@@ -244,18 +398,37 @@ unsafe extern "C" fn plugin_activate(
     if plugin.is_null() || (*plugin).plugin_data.is_null() {
         return false;
     }
-    let inst = &mut *((*plugin).plugin_data as *mut MonitorPluginInstance);
-    inst.sample_rate_hz = sample_rate.max(8000.0);
-    inst.max_frames = (max_frames_count as usize).max(64);
-    inst.in_l = vec![0.0; inst.max_frames];
-    inst.in_r = vec![0.0; inst.max_frames];
-    inst.out_l = vec![0.0; inst.max_frames];
-    inst.out_r = vec![0.0; inst.max_frames];
+    let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
+    let max_f = (max_frames_count as usize).max(64);
+    if let Ok(mut ms) = inst.main_state.lock() {
+        ms.sample_rate_hz = sample_rate.max(8000.0);
+        ms.max_frames = max_f;
+        ms.has_loaded = false;
+    }
+    // Per CLAP spec, plugin_activate is called exclusively while audio processing is inactive.
+    let audio = &mut *inst.audio_state.get();
+    audio.in_l = vec![0.0; max_f];
+    audio.in_r = vec![0.0; max_f];
+    audio.out_l = vec![0.0; max_f];
+    audio.out_r = vec![0.0; max_f];
     inst.reload_active_profile();
+    // Apply initial compiled graph immediately while inactive so the very first block is ready
+    while let Some(payload) = audio.from_main.try_pop() {
+        if let Some(prev) = audio.compiled.replace(payload.graph) {
+            drop(prev);
+        }
+        audio.output_trim_linear = payload.output_trim_linear;
+    }
+    inst.start_watcher();
     true
 }
 
-unsafe extern "C" fn plugin_deactivate(_plugin: *const clap_plugin) {}
+unsafe extern "C" fn plugin_deactivate(plugin: *const clap_plugin) {
+    if !plugin.is_null() && !(*plugin).plugin_data.is_null() {
+        let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
+        inst.stop_watcher();
+    }
+}
 unsafe extern "C" fn plugin_start_processing(_plugin: *const clap_plugin) -> bool {
     true
 }
@@ -263,7 +436,7 @@ unsafe extern "C" fn plugin_stop_processing(_plugin: *const clap_plugin) {}
 unsafe extern "C" fn plugin_reset(_plugin: *const clap_plugin) {}
 unsafe extern "C" fn plugin_on_main_thread(plugin: *const clap_plugin) {
     if !plugin.is_null() && !(*plugin).plugin_data.is_null() {
-        let inst = &mut *((*plugin).plugin_data as *mut MonitorPluginInstance);
+        let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
         inst.reload_active_profile();
     }
 }
@@ -275,7 +448,17 @@ unsafe extern "C" fn plugin_process(
     if plugin.is_null() || process.is_null() || (*plugin).plugin_data.is_null() {
         return CLAP_PROCESS_CONTINUE;
     }
-    let inst = &mut *((*plugin).plugin_data as *mut MonitorPluginInstance);
+    let inst = &*((*plugin).plugin_data as *const MonitorPluginInstance);
+    let audio = &mut *inst.audio_state.get();
+
+    // Lock-free adopt any newly compiled graph pushed from main thread; retire old graph back to main thread GC!
+    while let Some(payload) = audio.from_main.try_pop() {
+        if let Some(old) = audio.compiled.replace(payload.graph) {
+            let _ = audio.to_main_gc.try_push(old);
+        }
+        audio.output_trim_linear = payload.output_trim_linear;
+    }
+
     let proc_ref = &*process;
     if proc_ref.audio_inputs_count == 0 || proc_ref.audio_outputs_count == 0 {
         return CLAP_PROCESS_CONTINUE;
@@ -283,8 +466,13 @@ unsafe extern "C" fn plugin_process(
 
     let in_bus = &*proc_ref.audio_inputs;
     let out_bus = &*proc_ref.audio_outputs;
-    let frames = (proc_ref.frames_count as usize).min(inst.in_l.len());
-    if frames == 0 || in_bus.data32.is_null() || out_bus.data32.is_null() {
+    let total_frames = proc_ref.frames_count as usize;
+    if total_frames == 0
+        || in_bus.channel_count == 0
+        || out_bus.channel_count == 0
+        || in_bus.data32.is_null()
+        || out_bus.data32.is_null()
+    {
         return CLAP_PROCESS_CONTINUE;
     }
 
@@ -300,10 +488,15 @@ unsafe extern "C" fn plugin_process(
     } else {
         out_l_ptr
     };
+    if in_l_ptr.is_null() || in_r_ptr.is_null() || out_l_ptr.is_null() || out_r_ptr.is_null() {
+        return CLAP_PROCESS_CONTINUE;
+    }
 
-    let bypass = inst.global_bypass || inst.offline_render_bypass || inst.compiled.is_none();
+    let bypass = inst.global_bypass.load(Ordering::Acquire)
+        || inst.offline_render_bypass.load(Ordering::Acquire)
+        || audio.compiled.is_none();
     if bypass {
-        for i in 0..frames {
+        for i in 0..total_frames {
             *out_l_ptr.add(i) = *in_l_ptr.add(i);
             if out_bus.channel_count >= 2 {
                 *out_r_ptr.add(i) = *in_r_ptr.add(i);
@@ -312,25 +505,32 @@ unsafe extern "C" fn plugin_process(
         return CLAP_PROCESS_CONTINUE;
     }
 
-    for i in 0..frames {
-        inst.in_l[i] = *in_l_ptr.add(i) as f64;
-        inst.in_r[i] = *in_r_ptr.add(i) as f64;
-    }
-
-    if let Some(graph) = &mut inst.compiled {
-        graph.process_block(
-            &inst.in_l[..frames],
-            &inst.in_r[..frames],
-            &mut inst.out_l[..frames],
-            &mut inst.out_r[..frames],
-        );
-    }
-
-    for i in 0..frames {
-        *out_l_ptr.add(i) = inst.out_l[i] as f32;
-        if out_bus.channel_count >= 2 {
-            *out_r_ptr.add(i) = inst.out_r[i] as f32;
+    let chunk_cap = audio.in_l.len().max(1);
+    let trim = audio.output_trim_linear;
+    let mut off = 0usize;
+    while off < total_frames {
+        let frames = (total_frames - off).min(chunk_cap);
+        for i in 0..frames {
+            audio.in_l[i] = *in_l_ptr.add(off + i) as f64;
+            audio.in_r[i] = *in_r_ptr.add(off + i) as f64;
         }
+
+        if let Some(graph) = &mut audio.compiled {
+            graph.process_block(
+                &audio.in_l[..frames],
+                &audio.in_r[..frames],
+                &mut audio.out_l[..frames],
+                &mut audio.out_r[..frames],
+            );
+        }
+
+        for i in 0..frames {
+            *out_l_ptr.add(off + i) = (audio.out_l[i] * trim) as f32;
+            if out_bus.channel_count >= 2 {
+                *out_r_ptr.add(off + i) = (audio.out_r[i] * trim) as f32;
+            }
+        }
+        off += frames;
     }
 
     CLAP_PROCESS_CONTINUE
@@ -376,7 +576,7 @@ unsafe extern "C" fn factory_get_plugin_descriptor(
 
 unsafe extern "C" fn factory_create_plugin(
     _factory: *const clap_plugin_factory,
-    _host: *const clap_host,
+    host: *const clap_host,
     plugin_id: *const c_char,
 ) -> *const clap_plugin {
     if plugin_id.is_null() {
@@ -387,7 +587,7 @@ unsafe extern "C" fn factory_create_plugin(
         return ptr::null();
     }
 
-    let instance = Box::new(MonitorPluginInstance::new());
+    let instance = Box::new(MonitorPluginInstance::new(host));
     let plugin = Box::new(clap_plugin {
         desc: &PLUGIN_DESC,
         plugin_data: Box::into_raw(instance) as *mut c_void,

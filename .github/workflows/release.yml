@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.4"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.5"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.4</string>
-            <key>CFBundleVersion</key><string>1.1.4</string>
+            <key>CFBundleShortVersionString</key><string>1.1.5</string>
+            <key>CFBundleVersion</key><string>1.1.5</string>
           </dict>
           </plist>
           EOF
@@ -227,12 +227,15 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.4 真空管 NAM Hi-Fi 自動校準與防破音重大升級
-          - **徹底解決開啟真空管 NAM 時出現破音之根本原因**：實機吉他真空管／前級 `.nam` 模型設計於樂器電平（`-18 ~ -36 dBFS`），當全電平商業串流音樂（`-1 dBFS`）直接輸入（尤其無大衰減 EQ、Auto-Headroom 為 `0 dB` 時）會瞬間過載進入 10%–50% THD 電吉他破音。
-          - **全新 3 階段 Hi-Fi Studio `.nam` 自動校準引擎**：
-            1. **自動輸入餘量墊降（Auto Input Headroom Pad）**：載入任意 `.nam` 模型時自動掃描最佳線性甜蜜點（`-1 dBFS` 峰值下 THD ≤ 2.2%，維持純淨溫潤偶次泛音、零破音；如需更濃染色可再調高 `Drive`）。
-            2. **自動 180° 極性反相校正**：自動修正 EP-3 / Deluxe 等反相前級模型之極性，確保並列乾濕混音（Dry/Wet）完全同相不抵銷。
-            3. **全頻寬（164 Hz / 445 Hz / 6 kHz）響度對齊與高頻防削波保護**：避免高頻 Bright Cap（如 Fender / EL84）將鈸聲推入數位削波，並加入 `-0.54 dBFS` 透明類比軟限幅保護。
+          ### ✨ v1.1.5 單一實例防重複啟動＋第三方 QA 全面健檢與 30+ 項即時音訊／穩定性修復
+          - **Windows 防重複啟動雙實體＋跨平台視窗喚起**：整合 `tauri-plugin-single-instance`，關閉至系統匣後再次點擊 `pc-dsp.exe` 直接喚起原視窗（絕不再出現兩個背景常駐實體）；同步補齊最小化視窗還原、macOS Dock 重新開啟喚醒、`Exit` 乾淨停引擎與系統匣 Bypass 即時同步。
+          - **全面強化聽力與單體安全保護（Switch Volume Guard）**：全域 Bypass 升級為 25 ms 等功率交叉淡變與獨立乾／濕雙軌音量保護；刪除／新建／匯入預設正確呈現音量保護橫幅；「保留為此檔輸出微調」改採單區塊原子切換零音量突衝。
+          - **100% 零 `malloc`／零 `Drop` 即時音訊引擎與驅動強化**：
+            - 所有 Profile 音量分析與 FIR FFT 移至控制執行緒，淘汰 DSP 圖交由有界無鎖環狀緩衝回收；外部 CLAP 宿主新增共享模組參考計數。
+            - 重寫 `PC-DSP Monitor.clap` DAW 監聽外掛為無鎖 SPSC + 背景自動熱更新；修復 macOS `PC-DSP Audio.driver` 環狀緩衝並發競爭與 `O(1)` 休眠喚醒時間戳。
+            - 修復關閉 ASRC 丟棄輸入幀、ASRC 欠載凍結與高取樣率水位縮放、單／奇數聲道串音、>4096 frames 分段處理、補齊 `I16`/`I32`/`U16` 硬體輸出、`TruePeakLimiter` 平滑前瞻視窗、96/192 kHz 遙測吞吐量與即時節點峰值。
+            - 修復 AutoEQ 啟用 FIR 雙重校正並將 FIR 納入 Auto-Headroom、濾波與 `.nam` 載入 `NaN`/穩定性防護、NAM `2x` 高八度偏移修正、濾波 `.txt` 左右獨立聲道往返、硬體量測自動重取樣與 Dual-FFT 延遲對齊。
+          - **桌面端流暢度與資料保護**：耗時操作改採非同步背景執行不凍結視窗、`workspace.json` 無損升級與損壞自動備份、啟動自動重載麥克風校準檔、修復 React 19 非同步狀態回滾、節點拖曳零重編譯、EQ 支援自由鍵入負號，以及全圖表 `ResizeObserver` 清晰重繪。
           EOF
 
       - uses: softprops/action-gh-release@v2

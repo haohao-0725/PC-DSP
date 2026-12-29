@@ -6,8 +6,16 @@ use state::AppState;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
+
+fn reveal_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,7 +26,12 @@ pub fn run() {
         )
         .try_init();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Register single-instance FIRST so launching a second pc-dsp.exe focuses the existing window
+        // instead of spawning duplicate tray icons and competing audio engines!
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            reveal_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .setup(|app| {
@@ -32,20 +45,29 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("PC-DSP — 64-bit 系統音訊校正與 DSP 常駐中")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => reveal_main_window(app),
                     "toggle_bypass" => {
                         let st = app.state::<AppState>();
-                        if let Ok(mut g) = st.0.lock() {
+                        let payload = if let Ok(mut g) = st.0.lock() {
                             g.global_bypass = !g.global_bypass;
                             let bp = g.global_bypass;
-                            g.engine.set_global_bypass(bp);
+                            let dec = g.engine.set_global_bypass(bp);
+                            if dec.triggered {
+                                g.last_guard_decision = Some(dec.clone());
+                            } else if !bp {
+                                g.last_guard_decision = None;
+                            }
                             g.sync_active_profile_file();
+                            Some(serde_json::json!({
+                                "bypass": bp,
+                                "guardDecision": dec,
+                            }))
+                        } else {
+                            None
                         };
+                        if let Some(p) = payload {
+                            let _ = app.emit("global-bypass-changed", p);
+                        }
                     }
                     "quit" => {
                         let st = app.state::<AppState>();
@@ -63,11 +85,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        reveal_main_window(tray.app_handle());
                     }
                 });
 
@@ -89,6 +107,8 @@ pub fn run() {
                 if minimize {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if let Ok(mut g) = window.app_handle().state::<AppState>().0.lock() {
+                    g.engine.stop();
                 }
             }
         })
@@ -130,6 +150,23 @@ pub fn run() {
             commands::scan_external_plugins,
             commands::quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PC-DSP desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building PC-DSP desktop application");
+
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            reveal_main_window(app_handle);
+        }
+        RunEvent::Exit => {
+            let st = app_handle.state::<AppState>();
+            if let Ok(mut g) = st.0.lock() {
+                g.engine.stop();
+            };
+        }
+        _ => {}
+    });
 }

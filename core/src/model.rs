@@ -401,8 +401,70 @@ impl DspGraph {
         Ok(order)
     }
 
-    /// Collect all active linear-filter biquad chains (L and R) for frequency response plotting
-    /// and Auto-Headroom estimation.
+    /// Return indices of nodes that lie on at least one directed path from `Input` to `Output`.
+    /// Unplugged / orphan nodes are excluded so they never skew curves, Auto-Headroom, or Volume Guard.
+    pub fn active_reachable_indices(&self) -> Vec<usize> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+        let mut input_idx = None;
+        let mut output_idx = None;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            id_to_idx.insert(node.id.as_str(), idx);
+            match node.kind {
+                NodeKind::Input => input_idx = Some(idx),
+                NodeKind::Output => output_idx = Some(idx),
+                _ => {}
+            }
+        }
+        let (Some(src), Some(dst)) = (input_idx, output_idx) else {
+            return (0..n).collect();
+        };
+
+        let mut fwd = vec![Vec::new(); n];
+        let mut rev = vec![Vec::new(); n];
+        for e in &self.edges {
+            if let (Some(&u), Some(&v)) = (
+                id_to_idx.get(e.from_node.as_str()),
+                id_to_idx.get(e.to_node.as_str()),
+            ) {
+                fwd[u].push(v);
+                rev[v].push(u);
+            }
+        }
+
+        let mut from_in = vec![false; n];
+        let mut q = VecDeque::new();
+        from_in[src] = true;
+        q.push_back(src);
+        while let Some(u) = q.pop_front() {
+            for &v in &fwd[u] {
+                if !from_in[v] {
+                    from_in[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+
+        let mut to_out = vec![false; n];
+        to_out[dst] = true;
+        q.push_back(dst);
+        while let Some(u) = q.pop_front() {
+            for &v in &rev[u] {
+                if !to_out[v] {
+                    to_out[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+
+        (0..n).filter(|&i| from_in[i] && to_out[i]).collect()
+    }
+
+    /// Collect all active, connected linear-filter biquad chains (L and R) for frequency response
+    /// plotting and Auto-Headroom estimation.
     pub fn collect_linear_biquads(
         &self,
         sample_rate_hz: f64,
@@ -411,7 +473,8 @@ impl DspGraph {
         let mut chain_r = Vec::new();
         let mut manual_preamp_db = 0.0;
 
-        for node in &self.nodes {
+        for idx in self.active_reachable_indices() {
+            let node = &self.nodes[idx];
             if !node.enabled {
                 continue;
             }
@@ -471,16 +534,56 @@ impl DspGraph {
         (chain_l, chain_r, manual_preamp_db)
     }
 
-    /// Compute peak positive boost across 15 Hz – 20 kHz and the recommended negative
-    /// Auto-Headroom preamp attenuation (in dB, `<= 0.0`).
+    /// Compute peak positive boost across 15 Hz – 20 kHz (including reachable enabled FIR
+    /// convolvers!) and the recommended negative Auto-Headroom preamp attenuation (in dB, `<= 0.0`).
     pub fn compute_auto_headroom_db(&self, sample_rate_hz: f64, margin_db: f64) -> f64 {
         let (chain_l, chain_r, _) = self.collect_linear_biquads(sample_rate_hz);
         let freqs = log_freq_grid(15.0, (sample_rate_hz * 0.48).min(20_000.0), 320);
-        let mut max_boost_db = 0.0_f64;
 
-        for f in freqs {
-            let ml = linear_to_db(eval_chain_complex(&chain_l, f, sample_rate_hz).norm());
-            let mr = linear_to_db(eval_chain_complex(&chain_r, f, sample_rate_hz).norm());
+        // Include frequency-domain magnitude of any connected, enabled FIR convolver nodes
+        let mut fir_boost_l = vec![0.0_f64; freqs.len()];
+        let mut fir_boost_r = vec![0.0_f64; freqs.len()];
+        let mut planner = realfft::RealFftPlanner::<f64>::new();
+        for idx in self.active_reachable_indices() {
+            let node = &self.nodes[idx];
+            if !node.enabled {
+                continue;
+            }
+            if let NodeKind::FirConvolver { taps_l, taps_r, .. } = &node.kind {
+                let eval_fir = |taps: &[f64], acc: &mut [f64], pl: &mut realfft::RealFftPlanner<f64>| {
+                    if taps.is_empty() {
+                        return;
+                    }
+                    let n_fft = (taps.len().next_power_of_two()).clamp(1024, 65_536);
+                    let r2c = pl.plan_fft_forward(n_fft);
+                    let mut buf = vec![0.0_f64; n_fft];
+                    let copy_len = taps.len().min(n_fft);
+                    buf[..copy_len].copy_from_slice(&taps[..copy_len]);
+                    let mut spec = r2c.make_output_vec();
+                    if r2c.process(&mut buf, &mut spec).is_ok() {
+                        let max_bin = spec.len().saturating_sub(1);
+                        for (i, &f) in freqs.iter().enumerate() {
+                            let bin_f = (f * n_fft as f64 / sample_rate_hz).clamp(0.0, max_bin as f64);
+                            let b0 = bin_f.floor() as usize;
+                            let b1 = (b0 + 1).min(max_bin);
+                            let frac = bin_f - b0 as f64;
+                            let mag = spec[b0].norm() * (1.0 - frac) + spec[b1].norm() * frac;
+                            acc[i] += linear_to_db(mag.max(1e-9));
+                        }
+                    }
+                };
+                eval_fir(taps_l, &mut fir_boost_l, &mut planner);
+                let right_taps = if taps_r.is_empty() { taps_l } else { taps_r };
+                eval_fir(right_taps, &mut fir_boost_r, &mut planner);
+            }
+        }
+
+        let mut max_boost_db = 0.0_f64;
+        for (i, &f) in freqs.iter().enumerate() {
+            let ml = linear_to_db(eval_chain_complex(&chain_l, f, sample_rate_hz).norm())
+                + fir_boost_l[i];
+            let mr = linear_to_db(eval_chain_complex(&chain_r, f, sample_rate_hz).norm())
+                + fir_boost_r[i];
             max_boost_db = max_boost_db.max(ml).max(mr);
         }
 
@@ -499,7 +602,8 @@ impl DspGraph {
         guardrails: &PhysicalGuardrailConfig,
     ) -> f64 {
         let (chain_l, chain_r, manual_preamp_db) = self.collect_linear_biquads(sample_rate_hz);
-        let has_auto_headroom = self.nodes.iter().any(|n| {
+        let has_auto_headroom = self.active_reachable_indices().into_iter().any(|i| {
+            let n = &self.nodes[i];
             n.enabled
                 && matches!(
                     n.kind,
@@ -568,8 +672,9 @@ impl DspGraph {
             });
         }
 
-        // Check for high-Q large positive boosts
-        for node in &self.nodes {
+        // Check for high-Q large positive boosts (reachable connected nodes only)
+        for idx in self.active_reachable_indices() {
+            let node = &self.nodes[idx];
             if !node.enabled {
                 continue;
             }
@@ -1259,5 +1364,63 @@ mod tests {
         let comp_json = r#"{"type":"compressor","thresholdDb":-16,"ratio":3,"attackMs":12,"releaseMs":120,"kneeDb":4,"makeupDb":0,"autoMakeup":false,"sidechainHpfHz":80,"mix":1.0}"#;
         let comp: NodeKind = serde_json::from_str(comp_json).expect("camelCase compressor");
         assert!(matches!(comp, NodeKind::Compressor { auto_makeup: false, .. }));
+    }
+
+    #[test]
+    fn orphan_nodes_are_excluded_and_fir_boost_is_included_in_auto_headroom() {
+        let mut p = Profile::factory_bypass();
+        // Add an unplugged +12 dB EQ node (no edges connecting it)
+        p.graph.nodes.push(DspNode {
+            id: "orphan-eq".into(),
+            label: "Orphan".into(),
+            enabled: true,
+            x: 100.0,
+            y: 200.0,
+            kind: NodeKind::ToneEq {
+                bands: vec![PeqBand::peaking("b1", 500.0, 12.0, 1.0)],
+            },
+        });
+        assert!(
+            p.graph.compute_auto_headroom_db(48_000.0, 0.5).abs() < 1e-6,
+            "unplugged orphan node must not subtract headroom"
+        );
+
+        // Now insert a connected +6 dB (linear 2.0) FIR impulse into the live path
+        p.graph.edges.clear();
+        p.graph.nodes.push(DspNode {
+            id: "fir-gain".into(),
+            label: "FIR +6dB".into(),
+            enabled: true,
+            x: 200.0,
+            y: 100.0,
+            kind: NodeKind::FirConvolver {
+                label: "2x gain".into(),
+                phase_mode: FirPhaseMode::MinimumPhase,
+                ir_path: None,
+                taps_l: vec![2.0],
+                taps_r: vec![2.0],
+            },
+        });
+        p.graph.edges.push(DspEdge {
+            id: "e1".into(),
+            from_node: "in".into(),
+            from_port: 0,
+            to_node: "fir-gain".into(),
+            to_port: 0,
+            gain_db: 0.0,
+        });
+        p.graph.edges.push(DspEdge {
+            id: "e2".into(),
+            from_node: "fir-gain".into(),
+            from_port: 0,
+            to_node: "out".into(),
+            to_port: 0,
+            gain_db: 0.0,
+        });
+        let ah = p.graph.compute_auto_headroom_db(48_000.0, 0.5);
+        assert!(
+            (ah - (-6.52)).abs() < 0.2,
+            "connected +6 dB FIR should require ~-6.5 dB headroom, got {ah:.2} dB"
+        );
     }
 }

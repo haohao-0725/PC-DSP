@@ -386,6 +386,113 @@ type ContextMenuState =
   | { kind: 'edge'; x: number; y: number; edgeId: string }
   | { kind: 'canvas'; x: number; y: number };
 
+function graphHasCycle(nodes: DspNode[], edges: DspEdge[]): boolean {
+  const adj = new Map<string, string[]>();
+  const inDeg = new Map<string, number>();
+  for (const n of nodes) {
+    adj.set(n.id, []);
+    inDeg.set(n.id, 0);
+  }
+  for (const e of edges) {
+    if (e.fromNode === e.toNode) return true;
+    if (!adj.has(e.fromNode) || !inDeg.has(e.toNode)) continue;
+    adj.get(e.fromNode)!.push(e.toNode);
+    inDeg.set(e.toNode, (inDeg.get(e.toNode) ?? 0) + 1);
+  }
+  const q: string[] = [];
+  for (const [id, d] of inDeg.entries()) {
+    if (d === 0) q.push(id);
+  }
+  let visited = 0;
+  while (q.length > 0) {
+    const u = q.shift()!;
+    visited++;
+    for (const v of adj.get(u) ?? []) {
+      const next = (inDeg.get(v) ?? 0) - 1;
+      inDeg.set(v, next);
+      if (next === 0) q.push(v);
+    }
+  }
+  return visited !== nodes.length;
+}
+
+/** Local-draft numeric input allowing smooth typing of '-', decimals, and clearing before committing. */
+function DraftNumberInput({
+  value,
+  min,
+  max,
+  step,
+  ariaLabel,
+  onCommit,
+  className,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  ariaLabel: string;
+  onCommit: (next: number) => void;
+  className?: string;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  const commit = () => {
+    const parsed = Number(draft.trim());
+    if (draft.trim() !== '' && Number.isFinite(parsed)) {
+      const clamped = Math.max(min, Math.min(max, parsed));
+      setDraft(String(clamped));
+      if (clamped !== value) onCommit(clamped);
+    } else {
+      setDraft(String(value));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        // Live-commit valid complete numbers while keeping '-', '', '1.' editable!
+        if (/^-?\d+(\.\d+)?$/.test(raw.trim())) {
+          const parsed = Number(raw.trim());
+          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        commit();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commit();
+          (e.currentTarget as HTMLInputElement).blur();
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const delta = e.key === 'ArrowUp' ? step : -step;
+          const next = Number(Math.max(min, Math.min(max, value + delta)).toFixed(3));
+          setDraft(String(next));
+          onCommit(next);
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
 export function UnifiedStudioView({
   profile,
   analysis,
@@ -422,9 +529,46 @@ export function UnifiedStudioView({
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [scanReport, setScanReport] = useState<PluginScanReport | null>(null);
   const [scanningPlugins, setScanningPlugins] = useState(false);
+  const [dragPos, setDragPos] = useState<{ nodeId: string; x: number; y: number } | null>(null);
+  const dragPosRef = useRef<{ nodeId: string; x: number; y: number } | null>(null);
+  dragPosRef.current = dragPos;
 
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ nodeId: string; dx: number; dy: number } | null>(null);
+  const updateSingleNodeRef = useRef<
+    (nodeId: string, updater: (n: DspNode) => DspNode, coalesce?: boolean) => void
+  >(() => {});
+
+  // Finish node dragging cleanly even if the user releases the mouse outside the 235px canvas!
+  useEffect(() => {
+    const finishDrag = () => {
+      if (!dragRef.current) return;
+      const cur = dragPosRef.current;
+      const dragId = dragRef.current.nodeId;
+      dragRef.current = null;
+      setDragPos(null);
+      if (cur && cur.nodeId === dragId) {
+        const { nodeId, x, y } = cur;
+        updateSingleNodeRef.current(nodeId, (n) => ({ ...n, x, y }), true);
+      }
+    };
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    return () => {
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+    };
+  }, []);
+
+  const displayNodes = useMemo(
+    () =>
+      dragPos
+        ? profile.graph.nodes.map((n) =>
+            n.id === dragPos.nodeId ? { ...n, x: dragPos.x, y: dragPos.y } : n,
+          )
+        : profile.graph.nodes,
+    [profile.graph.nodes, dragPos],
+  );
 
   useEffect(() => {
     if (!profile.graph.nodes.some((n) => n.id === selectedNodeId)) {
@@ -464,6 +608,7 @@ export function UnifiedStudioView({
       coalesce,
     );
   };
+  updateSingleNodeRef.current = updateSingleNode;
 
   const insertNode = (preset: AddPreset, targetEdgeId?: string) => {
     const ts = Date.now();
@@ -573,15 +718,27 @@ export function UnifiedStudioView({
     const inEdges = profile.graph.edges.filter((e) => e.toNode === nodeId);
     const outEdges = profile.graph.edges.filter((e) => e.fromNode === nodeId);
     const nextEdges = profile.graph.edges.filter((e) => e.fromNode !== nodeId && e.toNode !== nodeId);
-    if (inEdges.length === 1 && outEdges.length === 1) {
-      nextEdges.push({
-        id: `bridge-${Date.now()}`,
-        fromNode: inEdges[0].fromNode,
-        fromPort: inEdges[0].fromPort,
-        toNode: outEdges[0].toNode,
-        toPort: outEdges[0].toPort,
-        gainDb: 0,
-      });
+    // Stitch port-0 primary signal path even when removing multi-port Splitter / Mixer / Crossover!
+    const primaryIn = inEdges.find((e) => e.toPort === 0) ?? inEdges[0];
+    const primaryOut = outEdges.find((e) => e.fromPort === 0) ?? outEdges[0];
+    if (primaryIn && primaryOut && primaryIn.fromNode !== primaryOut.toNode) {
+      const exists = nextEdges.some(
+        (e) =>
+          e.fromNode === primaryIn.fromNode &&
+          e.fromPort === primaryIn.fromPort &&
+          e.toNode === primaryOut.toNode &&
+          e.toPort === primaryOut.toPort,
+      );
+      if (!exists) {
+        nextEdges.push({
+          id: `bridge-${Date.now()}`,
+          fromNode: primaryIn.fromNode,
+          fromPort: primaryIn.fromPort,
+          toNode: primaryOut.toNode,
+          toPort: primaryOut.toPort,
+          gainDb: 0,
+        });
+      }
     }
     const nextNodes = autoLayoutNodes(
       profile.graph.nodes.filter((n) => n.id !== nodeId),
@@ -589,7 +746,7 @@ export function UnifiedStudioView({
     );
     updateGraph(nextNodes, nextEdges);
     setSelectedNodeId(nextNodes[1]?.id ?? nextNodes[0]?.id ?? null);
-    onStatusMessage(`已移除「${target.label}」並自動縫合前後連線（Ctrl+Z 可復原）`);
+    onStatusMessage(`已移除「${target.label}」並自動縫合主訊號連線（Ctrl+Z 可復原）`);
   };
 
   const moveNodeOrder = (nodeId: string, dir: 'left' | 'right') => {
@@ -623,6 +780,20 @@ export function UnifiedStudioView({
       return;
     }
 
+    // Only allow swapping adjacent single-in / single-out serial nodes to prevent parallel DAG cycles!
+    const isSerialSingle = (id: string, kindType: DspNode['kind']['type']) => {
+      if (kindType === 'splitter' || kindType === 'mixer' || kindType === 'crossoverSplit') {
+        return false;
+      }
+      const inCnt = edges.filter((e) => e.toNode === id).length;
+      const outCnt = edges.filter((e) => e.fromNode === id).length;
+      return inCnt === 1 && outCnt === 1;
+    };
+    if (!isSerialSingle(firstId, firstNode.kind.type) || !isSerialSingle(secondId, secondNode.kind.type)) {
+      onStatusMessage('並列分流／混音／分頻匯流節點無法直接前後交換，請改以拖曳連線調整拓撲');
+      return;
+    }
+
     const nextEdges: DspEdge[] = edges.map((e) => {
       if (e.fromNode === firstId && e.toNode === secondId) {
         return { ...e, fromNode: secondId, toNode: firstId };
@@ -635,6 +806,11 @@ export function UnifiedStudioView({
       }
       return e;
     });
+
+    if (graphHasCycle(nodes, nextEdges)) {
+      onStatusMessage('此交換會形成回授循環（Cycle），已自動阻止');
+      return;
+    }
 
     const nextNodes = autoLayoutNodes(nodes, nextEdges);
     updateGraph(nextNodes, nextEdges);
@@ -965,10 +1141,18 @@ export function UnifiedStudioView({
             if (!drag) return;
             const nx = Math.max(12, Math.round(px - drag.dx));
             const ny = Math.max(12, Math.round(py - drag.dy));
-            updateSingleNode(drag.nodeId, (n) => ({ ...n, x: nx, y: ny }), true);
+            setDragPos({ nodeId: drag.nodeId, x: nx, y: ny });
           }}
           onPointerUp={() => {
-            dragRef.current = null;
+            if (dragRef.current && dragPos && dragPos.nodeId === dragRef.current.nodeId) {
+              const { nodeId, x, y } = dragPos;
+              setDragPos(null);
+              dragRef.current = null;
+              updateSingleNode(nodeId, (n) => ({ ...n, x, y }), true);
+            } else {
+              setDragPos(null);
+              dragRef.current = null;
+            }
           }}
           onClick={(e) => {
             if (e.target === e.currentTarget) {
@@ -988,8 +1172,8 @@ export function UnifiedStudioView({
             {/* SVG Edges Layer — Strictly Topological Parallel Styling + Centered Horizontal Arrows */}
             <svg width={canvasW} height={canvasH} className="absolute inset-0 pointer-events-none">
               {profile.graph.edges.map((edge) => {
-                const src = profile.graph.nodes.find((n) => n.id === edge.fromNode);
-                const dst = profile.graph.nodes.find((n) => n.id === edge.toNode);
+                const src = displayNodes.find((n) => n.id === edge.fromNode);
+                const dst = displayNodes.find((n) => n.id === edge.toNode);
                 if (!src || !dst) return null;
 
                 const srcW = getNodeWidth(src.kind);
@@ -1060,8 +1244,8 @@ export function UnifiedStudioView({
 
             {/* Edge Midpoint Floating Controls (+ Insert / × Disconnect) */}
             {profile.graph.edges.map((edge) => {
-              const src = profile.graph.nodes.find((n) => n.id === edge.fromNode);
-              const dst = profile.graph.nodes.find((n) => n.id === edge.toNode);
+              const src = displayNodes.find((n) => n.id === edge.fromNode);
+              const dst = displayNodes.find((n) => n.id === edge.toNode);
               if (!src || !dst) return null;
               const isVisible = hoveredEdgeId === edge.id || insertOnEdgeId === edge.id;
               if (!isVisible) return null;
@@ -1143,7 +1327,7 @@ export function UnifiedStudioView({
             })}
 
             {/* Distinct-Silhouette Draggable DSP Nodes */}
-            {profile.graph.nodes.map((node) => {
+            {displayNodes.map((node) => {
               const selected = node.id === selectedNodeId;
               const accent = nodeAccent(node.kind);
               const w = getNodeWidth(node.kind);
@@ -1640,44 +1824,41 @@ export function UnifiedStudioView({
                         <option value="lowPass">LP 低通</option>
                         <option value="notch">NO 陷波</option>
                       </select>
-                      <input
-                        type="number"
+                      <DraftNumberInput
                         step={5}
-                        aria-label="頻率 Hz"
+                        min={10}
+                        max={22000}
+                        ariaLabel="頻率 Hz"
                         value={b.freqHz}
-                        onChange={(e) =>
+                        onCommit={(val) =>
                           updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id ? { ...x, freqHz: Number(e.target.value) } : x,
-                            ),
+                            bands.map((x) => (x.id === b.id ? { ...x, freqHz: val } : x)),
                           )
                         }
                         className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
                       />
-                      <input
-                        type="number"
+                      <DraftNumberInput
                         step={0.2}
-                        aria-label="增益 dB"
+                        min={-30}
+                        max={24}
+                        ariaLabel="增益 dB"
                         value={b.gainDb}
-                        onChange={(e) =>
+                        onCommit={(val) =>
                           updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id ? { ...x, gainDb: Number(e.target.value) } : x,
-                            ),
+                            bands.map((x) => (x.id === b.id ? { ...x, gainDb: val } : x)),
                           )
                         }
                         className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"
                       />
-                      <input
-                        type="number"
+                      <DraftNumberInput
                         step={0.1}
-                        aria-label="Q 值"
+                        min={0.1}
+                        max={25}
+                        ariaLabel="Q 值"
                         value={b.q}
-                        onChange={(e) =>
+                        onCommit={(val) =>
                           updateSelectedEqBands((bands) =>
-                            bands.map((x) =>
-                              x.id === b.id ? { ...x, q: Number(e.target.value) } : x,
-                            ),
+                            bands.map((x) => (x.id === b.id ? { ...x, q: val } : x)),
                           )
                         }
                         className="bg-[#0d0f12] border border-[rgba(236,239,244,0.12)] rounded px-2 py-1 font-mono-num text-xs"

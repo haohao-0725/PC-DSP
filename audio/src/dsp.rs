@@ -339,6 +339,8 @@ impl StudioCompressor {
 
     #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         let (sl, sr) = match &mut self.sc_hpf {
             Some(hpf) => hpf.process(l, r),
             None => (l, r),
@@ -352,6 +354,9 @@ impl StudioCompressor {
             self.release_coeff
         };
         self.env_db = coeff * self.env_db + (1.0 - coeff) * det_db;
+        if !self.env_db.is_finite() {
+            self.env_db = -120.0;
+        }
 
         // Soft-knee gain computer
         let over = self.env_db - self.threshold_db;
@@ -387,10 +392,13 @@ impl StudioCompressor {
 /// zero digital clipping and protect DIY coaxial drivers from transient overshoots.
 pub struct TruePeakLimiter {
     ceiling_linear: f64,
+    attack_coeff: f64,
     release_coeff: f64,
     lookahead_samples: usize,
     buf_l: Vec<f64>,
     buf_r: Vec<f64>,
+    gain_win: Vec<f64>,
+    gain_win_pos: usize,
     write_pos: usize,
     hist_l: [f64; 4],
     hist_r: [f64; 4],
@@ -403,13 +411,18 @@ impl TruePeakLimiter {
         let lookahead_samples = ((lookahead_ms.clamp(0.2, 10.0) * 0.001 * sample_rate_hz).round()
             as usize)
             .max(1);
+        // Smooth lookahead attack (~4 time constants within lookahead window -> zero 0-ms click!)
+        let attack_coeff = (-1.0 / (lookahead_samples as f64 * 0.25).max(1.0)).exp();
         let release_coeff = (-1.0 / ((release_ms.max(10.0) * 0.001) * sample_rate_hz)).exp();
         Self {
             ceiling_linear: db_to_linear(ceiling_dbtp.min(-0.1)),
+            attack_coeff,
             release_coeff,
             lookahead_samples,
             buf_l: vec![0.0; lookahead_samples + 1],
             buf_r: vec![0.0; lookahead_samples + 1],
+            gain_win: vec![1.0; lookahead_samples],
+            gain_win_pos: 0,
             write_pos: 0,
             hist_l: [0.0; 4],
             hist_r: [0.0; 4],
@@ -444,26 +457,43 @@ impl TruePeakLimiter {
 
     #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         self.hist_l.rotate_left(1);
         self.hist_l[3] = l;
         self.hist_r.rotate_left(1);
         self.hist_r[3] = r;
 
         let tp = Self::hermite_4x_peak(&self.hist_l).max(Self::hermite_4x_peak(&self.hist_r));
-        let target_gain = if tp > self.ceiling_linear {
-            self.ceiling_linear / tp
+        let inst_gain = if tp > self.ceiling_linear && tp.is_finite() {
+            (self.ceiling_linear / tp).clamp(0.0, 1.0)
         } else {
             1.0
         };
 
-        // Fast attack over lookahead window, smooth release
+        // Sliding lookahead min-gain window: holds required attenuation until peak exits delay line
+        self.gain_win[self.gain_win_pos] = inst_gain;
+        self.gain_win_pos += 1;
+        if self.gain_win_pos >= self.gain_win.len() {
+            self.gain_win_pos = 0;
+        }
+        let mut target_gain = 1.0_f64;
+        for &g in &self.gain_win {
+            if g < target_gain {
+                target_gain = g;
+            }
+        }
+
+        // Smooth attack across lookahead window, smooth release after peak clears
         if target_gain < self.gain_smooth {
-            let att_step = 1.0 / (self.lookahead_samples as f64 * 0.5).max(1.0);
-            self.gain_smooth = (self.gain_smooth + (target_gain - self.gain_smooth) * att_step)
-                .min(target_gain);
+            self.gain_smooth =
+                self.attack_coeff * self.gain_smooth + (1.0 - self.attack_coeff) * target_gain;
         } else {
             self.gain_smooth =
                 self.release_coeff * self.gain_smooth + (1.0 - self.release_coeff) * target_gain;
+        }
+        if !self.gain_smooth.is_finite() {
+            self.gain_smooth = 1.0;
         }
 
         let len = self.buf_l.len();
@@ -1041,6 +1071,9 @@ impl CompiledDspGraph {
                 RuntimeProcessor::Output | RuntimeProcessor::Bypass => {
                     node.out0_l[..n].copy_from_slice(&node.in0_l[..n]);
                     node.out0_r[..n].copy_from_slice(&node.in0_r[..n]);
+                    // Mirror port 0 to port 1 when a multi-output node (Splitter / Crossover) is bypassed
+                    node.out1_l[..n].copy_from_slice(&node.in0_l[..n]);
+                    node.out1_r[..n].copy_from_slice(&node.in0_r[..n]);
                 }
                 RuntimeProcessor::Preamp {
                     gain_l,
@@ -1183,37 +1216,51 @@ impl CompiledDspGraph {
 
             let mut pk = 0.0_f64;
             for i in 0..n {
+                if !node.out0_l[i].is_finite() {
+                    node.out0_l[i] = 0.0;
+                }
+                if !node.out0_r[i].is_finite() {
+                    node.out0_r[i] = 0.0;
+                }
                 pk = pk.max(node.out0_l[i].abs()).max(node.out0_r[i].abs());
             }
             node.last_peak_db = linear_to_db(pk);
         }
 
-        out_l.copy_from_slice(&self.nodes[self.output_slot].out0_l[..n]);
-        out_r.copy_from_slice(&self.nodes[self.output_slot].out0_r[..n]);
+        out_l[..n].copy_from_slice(&self.nodes[self.output_slot].out0_l[..n]);
+        out_r[..n].copy_from_slice(&self.nodes[self.output_slot].out0_r[..n]);
         metrics
     }
 }
 
-/// Dual-slot real-time engine supporting click-free equal-power profile crossfading
-/// and smooth Switch Volume Guard protection.
+/// Dual-slot real-time engine supporting click-free equal-power profile crossfading,
+/// click-free guarded Global Bypass, and smooth Switch Volume Guard protection.
 pub struct DualSlotDspEngine {
     sample_rate_hz: f64,
-    active: CompiledDspGraph,
-    fading_out: Option<CompiledDspGraph>,
+    active: Box<CompiledDspGraph>,
+    fading_out: Option<Box<CompiledDspGraph>>,
     xfade_pos: usize,
     xfade_len: usize,
     active_level_info: ProfileLevelInfo,
     active_output_trim_linear: f64,
     prev_output_trim_linear: f64,
-    /// Switch Volume Guard linear gain smoother (instant safe attenuation, smooth release ramp).
+    /// Switch Volume Guard linear gain smoother for the WET (active profile) branch.
     guard_current_linear: f64,
     guard_target_linear: f64,
     guard_ramp_step_linear: f64,
     guard_active_db: f64,
+    /// Independent Switch Volume Guard smoother for the DRY (Global Bypass) branch so enabling
+    /// or disabling Global Bypass NEVER double-attenuates the active profile's wet output!
+    bypass_guard_current_linear: f64,
+    bypass_guard_target_linear: f64,
+    bypass_guard_active_db: f64,
     master_current_linear: f64,
     master_target_linear: f64,
     muted: bool,
     global_bypass: bool,
+    /// Smooth 25 ms equal-power bypass crossfade position (`0.0` = active DSP, `1.0` = dry bypass).
+    bypass_mix: f64,
+    bypass_slew_step: f64,
     scratch_a_l: Vec<f64>,
     scratch_a_r: Vec<f64>,
     scratch_b_l: Vec<f64>,
@@ -1235,7 +1282,7 @@ impl DualSlotDspEngine {
 
         Ok(Self {
             sample_rate_hz,
-            active: compiled,
+            active: Box::new(compiled),
             fading_out: None,
             xfade_pos: xfade_len,
             xfade_len,
@@ -1246,10 +1293,15 @@ impl DualSlotDspEngine {
             guard_target_linear: 1.0,
             guard_ramp_step_linear: 1.0 / (0.400 * sample_rate_hz).max(1.0),
             guard_active_db: 0.0,
+            bypass_guard_current_linear: 1.0,
+            bypass_guard_target_linear: 1.0,
+            bypass_guard_active_db: 0.0,
             master_current_linear: 1.0,
             master_target_linear: 1.0,
             muted: false,
             global_bypass: false,
+            bypass_mix: 0.0,
+            bypass_slew_step: 1.0 / (xfade_len as f64),
             scratch_a_l: vec![0.0; max_f],
             scratch_a_r: vec![0.0; max_f],
             scratch_b_l: vec![0.0; max_f],
@@ -1257,46 +1309,159 @@ impl DualSlotDspEngine {
         })
     }
 
-    /// Switch to a pre-compiled profile graph with equal-power crossfade and Switch Volume Guard!
-    pub fn switch_profile(
+    /// Strictly zero-allocation RT profile swap (all level/guard math pre-computed off-thread,
+    /// and graph ownership transfers via pre-boxed `Box<CompiledDspGraph>` with zero RT malloc).
+    pub fn switch_compiled_rt(
         &mut self,
-        new_profile: &Profile,
-        new_compiled: CompiledDspGraph,
-        guard_cfg: &pcdsp_core::model::SwitchVolumeGuardConfig,
-    ) -> SwitchGuardDecision {
-        let new_info = ProfileLevelInfo::from_profile(new_profile, self.sample_rate_hz);
-        let decision = evaluate_profile_switch(&self.active_level_info, &new_info, guard_cfg);
-
-        // Engage temporary safety attenuation immediately on the new target slot (never louder!)
-        if decision.triggered && decision.temporary_attenuation_db < -0.05 {
-            let safe_lin = db_to_linear(decision.temporary_attenuation_db);
+        new_compiled: Box<CompiledDspGraph>,
+        output_trim_linear: f64,
+        guard_atten_db: f64,
+        release_ramp_ms: f64,
+    ) -> Option<Box<CompiledDspGraph>> {
+        let prev_effective_trim = self.active_output_trim_linear * self.guard_current_linear;
+        if guard_atten_db < -0.05 {
+            let safe_lin = db_to_linear(guard_atten_db);
             self.guard_current_linear = safe_lin;
             self.guard_target_linear = safe_lin;
-            self.guard_active_db = decision.temporary_attenuation_db;
+            self.guard_active_db = guard_atten_db;
             self.guard_ramp_step_linear =
-                1.0 / ((guard_cfg.release_ramp_ms.max(50.0) * 0.001) * self.sample_rate_hz);
+                1.0 / ((release_ramp_ms.max(50.0) * 0.001) * self.sample_rate_hz);
         } else {
             self.guard_target_linear = 1.0;
             self.guard_active_db = 0.0;
         }
 
         let old = std::mem::replace(&mut self.active, new_compiled);
-        self.fading_out = Some(old);
+        let displaced = self.fading_out.replace(old);
         self.xfade_pos = 0;
-        self.prev_output_trim_linear = self.active_output_trim_linear;
-        self.active_output_trim_linear = db_to_linear(new_profile.output_trim_db);
+        self.prev_output_trim_linear = prev_effective_trim;
+        self.active_output_trim_linear = output_trim_linear;
+        displaced
+    }
+
+    /// Strictly zero-allocation atomic RT trim bake + Switch Volume Guard release.
+    pub fn switch_compiled_and_release_guard_rt(
+        &mut self,
+        new_compiled: Box<CompiledDspGraph>,
+        output_trim_linear: f64,
+    ) -> Option<Box<CompiledDspGraph>> {
+        let prev_effective_trim = self.active_output_trim_linear * self.guard_current_linear;
+        self.guard_current_linear = 1.0;
+        self.guard_target_linear = 1.0;
+        self.guard_active_db = 0.0;
+        self.bypass_guard_current_linear = 1.0;
+        self.bypass_guard_target_linear = 1.0;
+        self.bypass_guard_active_db = 0.0;
+
+        let old = std::mem::replace(&mut self.active, new_compiled);
+        let displaced = self.fading_out.replace(old);
+        self.xfade_pos = 0;
+        self.prev_output_trim_linear = prev_effective_trim;
+        self.active_output_trim_linear = output_trim_linear;
+        displaced
+    }
+
+    /// Strictly zero-allocation RT Global Bypass toggle with independent dry-lane Volume Guard
+    /// (never double-attenuates the active wet signal during crossfade or upon un-bypassing!).
+    pub fn set_global_bypass_rt(
+        &mut self,
+        bypass: bool,
+        bypass_guard_atten_db: f64,
+        release_ramp_ms: f64,
+    ) {
+        if self.global_bypass == bypass {
+            return;
+        }
+        self.global_bypass = bypass;
+        if bypass {
+            if bypass_guard_atten_db < -0.05 {
+                // Match current audible wet loudness (including any active wet profile guard)
+                let safe_lin = db_to_linear(bypass_guard_atten_db) * self.guard_current_linear;
+                self.bypass_guard_current_linear = safe_lin;
+                self.bypass_guard_target_linear = safe_lin;
+                self.bypass_guard_active_db = bypass_guard_atten_db;
+                self.guard_ramp_step_linear =
+                    1.0 / ((release_ramp_ms.max(50.0) * 0.001) * self.sample_rate_hz);
+            } else if self.guard_current_linear < 0.994 {
+                // Inherit active wet-lane protection (e.g. just switched Speaker -> Headphones and hit Bypass)
+                self.bypass_guard_current_linear = self.guard_current_linear;
+                self.bypass_guard_target_linear = self.guard_current_linear;
+                self.bypass_guard_active_db = self.guard_active_db;
+            } else {
+                self.bypass_guard_current_linear = 1.0;
+                self.bypass_guard_target_linear = 1.0;
+                self.bypass_guard_active_db = 0.0;
+            }
+        } else {
+            // Keep `bypass_guard_current_linear` intact during the 25 ms dry fade-out so dry
+            // never spikes +20 dB mid-fade; it resets cleanly once `bypass_mix` hits 0.0.
+            self.bypass_guard_active_db = 0.0;
+        }
+    }
+
+    /// Switch to a pre-compiled profile graph with equal-power crossfade and Switch Volume Guard
+    /// (convenience helper for offline/test callers; live routing pre-computes off-thread via `switch_compiled_rt`).
+    pub fn switch_profile(
+        &mut self,
+        new_profile: &Profile,
+        new_compiled: CompiledDspGraph,
+        guard_cfg: &pcdsp_core::model::SwitchVolumeGuardConfig,
+    ) -> (SwitchGuardDecision, Option<Box<CompiledDspGraph>>) {
+        let new_info = ProfileLevelInfo::from_profile(new_profile, self.sample_rate_hz);
+        let decision = evaluate_profile_switch(&self.active_level_info, &new_info, guard_cfg);
+        let atten = if decision.triggered {
+            decision.temporary_attenuation_db
+        } else {
+            0.0
+        };
+        let displaced = self.switch_compiled_rt(
+            Box::new(new_compiled),
+            db_to_linear(new_profile.output_trim_db),
+            atten,
+            guard_cfg.release_ramp_ms,
+        );
         self.active_level_info = new_info;
-        decision
+        (decision, displaced)
+    }
+
+    /// Atomically swap in a profile with newly baked output trim AND clear Switch Volume Guard.
+    pub fn switch_profile_and_release_guard(
+        &mut self,
+        new_profile: &Profile,
+        new_compiled: CompiledDspGraph,
+    ) -> Option<Box<CompiledDspGraph>> {
+        let new_info = ProfileLevelInfo::from_profile(new_profile, self.sample_rate_hz);
+        let displaced = self.switch_compiled_and_release_guard_rt(
+            Box::new(new_compiled),
+            db_to_linear(new_profile.output_trim_db),
+        );
+        self.active_level_info = new_info;
+        displaced
+    }
+
+    /// Extract a retired crossfade graph once its fade completes so caller can drop it off the RT thread.
+    pub fn take_finished_fading_out(&mut self) -> Option<Box<CompiledDspGraph>> {
+        if self.fading_out.is_some() && self.xfade_pos >= self.xfade_len {
+            self.fading_out.take()
+        } else {
+            None
+        }
     }
 
     /// Smoothly release Switch Volume Guard attenuation back to 0 dB over `release_ramp_ms`.
     pub fn release_volume_guard(&mut self) {
         self.guard_target_linear = 1.0;
         self.guard_active_db = 0.0;
+        self.bypass_guard_target_linear = 1.0;
+        self.bypass_guard_active_db = 0.0;
     }
 
     pub fn active_guard_db(&self) -> f64 {
-        self.guard_active_db
+        if self.global_bypass {
+            self.bypass_guard_active_db
+        } else {
+            self.guard_active_db
+        }
     }
 
     pub fn set_master_gain_db(&mut self, gain_db: f64) {
@@ -1307,8 +1472,53 @@ impl DualSlotDspEngine {
         self.muted = muted;
     }
 
+    /// Toggle click-free equal-power Global Bypass WITH Switch Volume Guard protection
+    /// (offline/test helper; live routing pre-computes off-thread via `set_global_bypass_rt`).
+    pub fn set_global_bypass_guarded(
+        &mut self,
+        bypass: bool,
+        guard_cfg: &pcdsp_core::model::SwitchVolumeGuardConfig,
+    ) -> SwitchGuardDecision {
+        if self.global_bypass == bypass {
+            return SwitchGuardDecision {
+                triggered: false,
+                temporary_attenuation_db: 0.0,
+                unguarded_delta_db: 0.0,
+                reason: String::new(),
+            };
+        }
+        if bypass {
+            let bypass_info = ProfileLevelInfo {
+                profile_id: "__global_bypass__".to_string(),
+                profile_name: "全域 Bypass（直通）".to_string(),
+                output_group: self.active_level_info.output_group,
+                effective_midband_gain_db: 0.0,
+            };
+            let decision =
+                evaluate_profile_switch(&self.active_level_info, &bypass_info, guard_cfg);
+            let atten = if decision.triggered {
+                decision.temporary_attenuation_db
+            } else {
+                0.0
+            };
+            self.set_global_bypass_rt(true, atten, guard_cfg.release_ramp_ms);
+            decision
+        } else {
+            self.set_global_bypass_rt(false, 0.0, guard_cfg.release_ramp_ms);
+            SwitchGuardDecision {
+                triggered: false,
+                temporary_attenuation_db: 0.0,
+                unguarded_delta_db: 0.0,
+                reason: String::new(),
+            }
+        }
+    }
+
     pub fn set_global_bypass(&mut self, bypass: bool) {
-        self.global_bypass = bypass;
+        let _ = self.set_global_bypass_guarded(
+            bypass,
+            &pcdsp_core::model::SwitchVolumeGuardConfig::default(),
+        );
     }
 
     pub fn auto_headroom_db(&self) -> f64 {
@@ -1319,11 +1529,39 @@ impl DualSlotDspEngine {
         self.active.latency_frames()
     }
 
+    pub fn nam_runtime_summary(&self) -> String {
+        self.active.nam_runtime_summary()
+    }
+
     pub fn node_peaks(&self) -> Vec<(String, f64, bool)> {
         self.active.node_peaks()
     }
 
+    /// Copy live per-node peak dB values directly into a pre-allocated atomic array (zero RT alloc!).
+    pub fn write_node_peaks_atomic(&self, dst: &[std::sync::atomic::AtomicU32]) {
+        for (i, slot) in dst.iter().enumerate() {
+            if let Some(node) = self.active.nodes.get(i) {
+                slot.store(
+                    (node.last_peak_db as f32).to_bits(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn node_meta(&self) -> Vec<(String, bool)> {
+        self.active
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.enabled))
+            .collect()
+    }
+
     /// Process stereo `f64` block with click-free equal-power crossfade and Switch Volume Guard.
+    /// Does NOT drop retired `fading_out` graphs inside the audio callback; call
+    /// `take_finished_fading_out()` to send completed graphs to a non-RT GC thread.
     pub fn process_block(
         &mut self,
         in_l: &[f64],
@@ -1343,10 +1581,8 @@ impl DualSlotDspEngine {
             let ol = &mut out_l[offset..offset + n];
             let or = &mut out_r[offset..offset + n];
 
-            if self.global_bypass {
-                self.scratch_a_l[..n].copy_from_slice(il);
-                self.scratch_a_r[..n].copy_from_slice(ir);
-            } else {
+            let need_wet = !self.global_bypass || self.bypass_mix < 0.9999;
+            if need_wet {
                 let m = self.active.process_block(
                     il,
                     ir,
@@ -1355,9 +1591,13 @@ impl DualSlotDspEngine {
                 );
                 metrics.comp_gr_db = metrics.comp_gr_db.min(m.comp_gr_db);
                 metrics.limiter_gr_db = metrics.limiter_gr_db.min(m.limiter_gr_db);
+            } else {
+                self.scratch_a_l[..n].fill(0.0);
+                self.scratch_a_r[..n].fill(0.0);
             }
 
-            let is_xfading = self.fading_out.is_some() && self.xfade_pos < self.xfade_len;
+            let is_xfading =
+                need_wet && self.fading_out.is_some() && self.xfade_pos < self.xfade_len;
             if is_xfading {
                 if let Some(old) = &mut self.fading_out {
                     old.process_block(
@@ -1371,9 +1611,10 @@ impl DualSlotDspEngine {
 
             let master_goal = if self.muted { 0.0 } else { self.master_target_linear };
             let master_slew = 1.0 - (-1.0 / (0.012 * self.sample_rate_hz)).exp();
+            let bypass_goal = if self.global_bypass { 1.0 } else { 0.0 };
 
             for i in 0..n {
-                // Smooth Switch Volume Guard release
+                // Smooth Switch Volume Guard release (WET lane)
                 let g_diff = self.guard_target_linear - self.guard_current_linear;
                 if g_diff.abs() <= self.guard_ramp_step_linear {
                     self.guard_current_linear = self.guard_target_linear;
@@ -1381,12 +1622,40 @@ impl DualSlotDspEngine {
                     self.guard_current_linear += g_diff.signum() * self.guard_ramp_step_linear;
                 }
 
-                // Smooth Master / Mute ramp (click-free 12 ms)
-                self.master_current_linear += (master_goal - self.master_current_linear) * master_slew;
+                // Smooth Switch Volume Guard release (independent DRY/Bypass lane)
+                let bg_diff = self.bypass_guard_target_linear - self.bypass_guard_current_linear;
+                if bg_diff.abs() <= self.guard_ramp_step_linear {
+                    self.bypass_guard_current_linear = self.bypass_guard_target_linear;
+                } else {
+                    self.bypass_guard_current_linear +=
+                        bg_diff.signum() * self.guard_ramp_step_linear;
+                }
 
-                let (sig_l, sig_r) = if is_xfading && self.xfade_pos < self.xfade_len {
+                // Smooth Master / Mute ramp (click-free 12 ms)
+                self.master_current_linear +=
+                    (master_goal - self.master_current_linear) * master_slew;
+
+                // Smooth Global Bypass ramp (click-free 25 ms equal-power)
+                let b_diff = bypass_goal - self.bypass_mix;
+                if b_diff.abs() <= self.bypass_slew_step {
+                    self.bypass_mix = bypass_goal;
+                } else {
+                    self.bypass_mix += b_diff.signum() * self.bypass_slew_step;
+                }
+
+                // Reset dry bypass guard cleanly once dry fade-out has completed
+                if !self.global_bypass && self.bypass_mix <= 1e-6 {
+                    self.bypass_guard_current_linear = 1.0;
+                    self.bypass_guard_target_linear = 1.0;
+                }
+
+                let (wet_l, wet_r) = if !need_wet {
+                    (0.0, 0.0)
+                } else if is_xfading && self.xfade_pos < self.xfade_len {
                     let t = self.xfade_pos as f64 / self.xfade_len as f64;
-                    let gain_new = (t * FRAC_PI_2).sin() * self.active_output_trim_linear * self.guard_current_linear;
+                    let gain_new = (t * FRAC_PI_2).sin()
+                        * self.active_output_trim_linear
+                        * self.guard_current_linear;
                     let gain_old = (t * FRAC_PI_2).cos() * self.prev_output_trim_linear;
                     self.xfade_pos += 1;
                     (
@@ -1398,12 +1667,22 @@ impl DualSlotDspEngine {
                     (self.scratch_a_l[i] * g_new, self.scratch_a_r[i] * g_new)
                 };
 
-                ol[i] = sig_l * self.master_current_linear;
-                or[i] = sig_r * self.master_current_linear;
-            }
+                let (sig_l, sig_r) = if self.bypass_mix <= 1e-6 {
+                    (wet_l, wet_r)
+                } else if self.bypass_mix >= 1.0 - 1e-6 {
+                    let bg = self.bypass_guard_current_linear;
+                    (il[i] * bg, ir[i] * bg)
+                } else {
+                    let ang = self.bypass_mix * FRAC_PI_2;
+                    let g_dry = ang.sin() * self.bypass_guard_current_linear;
+                    let g_wet = ang.cos();
+                    (wet_l * g_wet + il[i] * g_dry, wet_r * g_wet + ir[i] * g_dry)
+                };
 
-            if self.fading_out.is_some() && self.xfade_pos >= self.xfade_len {
-                self.fading_out = None;
+                let fin_l = sig_l * self.master_current_linear;
+                let fin_r = sig_r * self.master_current_linear;
+                ol[i] = if fin_l.is_finite() { fin_l } else { 0.0 };
+                or[i] = if fin_r.is_finite() { fin_r } else { 0.0 };
             }
 
             offset += n;
@@ -1489,7 +1768,7 @@ mod tests {
             256,
         )
         .unwrap();
-        let decision = engine.switch_profile(&hp, compiled_hp, &guard_cfg);
+        let (decision, _) = engine.switch_profile(&hp, compiled_hp, &guard_cfg);
         assert!(decision.triggered);
 
         engine.process_block(&in_l, &in_l, &mut out_l, &mut out_r);
@@ -1498,6 +1777,40 @@ mod tests {
         assert!(
             post_peak <= pre_peak * 1.25,
             "volume guard failed: pre={pre_peak:.4}, post={post_peak:.4}"
+        );
+    }
+
+    #[test]
+    fn global_bypass_engages_volume_guard_on_attenuated_speaker_profile() {
+        let spk = Profile::factory_diy_coaxial_monitor();
+        let guard_cfg = pcdsp_core::model::SwitchVolumeGuardConfig::default();
+        let mut engine = DualSlotDspEngine::new(&spk, 48_000.0, 256).unwrap();
+
+        let n = 4096;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        let mut out_l = vec![0.0; n];
+        let mut out_r = vec![0.0; n];
+        engine.process_block(&in_l, &in_l, &mut out_l, &mut out_r);
+        let pre_peak = out_l[2048..].iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+
+        let decision = engine.set_global_bypass_guarded(true, &guard_cfg);
+        assert!(decision.triggered, "global bypass from LT40 speaker must trigger volume guard");
+
+        engine.process_block(&in_l, &in_l, &mut out_l, &mut out_r);
+        let post_peak = out_l[2048..].iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+        assert!(
+            post_peak <= pre_peak * 1.35,
+            "global bypass jumped too loud: pre={pre_peak:.4}, post={post_peak:.4}"
+        );
+        // Verify V-1 fix: turning bypass back OFF must NOT drop wet signal to -40 dB!
+        engine.set_global_bypass_guarded(false, &guard_cfg);
+        engine.process_block(&in_l, &in_l, &mut out_l, &mut out_r);
+        let restored_peak = out_l[1500..2500].iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+        assert!(
+            restored_peak >= pre_peak * 0.75 && restored_peak <= pre_peak * 1.25,
+            "un-bypass dipped or spiked unexpectedly: pre={pre_peak:.4}, restored={restored_peak:.4}"
         );
     }
 }

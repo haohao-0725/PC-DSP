@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PeqBand, ProfileCurveAnalysis, TelemetrySnapshot } from '../lib/types';
+import { useCanvasResize } from '../lib/useCanvasResize';
 
 export type ChartMode = 'magnitude' | 'phase' | 'groupDelay';
 
@@ -27,6 +28,7 @@ export function AcousticChartCanvas({
   onDragBand,
 }: AcousticChartCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const resizeTick = useCanvasResize(canvasRef);
   const draggingIdRef = useRef<string | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{ freq: number; val: number } | null>(null);
 
@@ -246,7 +248,7 @@ export function AcousticChartCanvas({
     }
 
     ctx.restore();
-  }, [analysis, telemetry, editableBands, selectedBandId, chartMode, hoverInfo]);
+  }, [analysis, telemetry, editableBands, selectedBandId, chartMode, hoverInfo, resizeTick]);
 
   const getPlotMetrics = () => {
     const canvas = canvasRef.current;
