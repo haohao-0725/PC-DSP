@@ -106,7 +106,14 @@ export default function App() {
   const analysisSeqRef = useRef<number>(0);
   const saveTimerRef = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ updated: Profile; rollback: Profile | null } | null>(null);
-  const masterGainTimerRef = useRef<number | null>(null);
+  const liveProfileInFlightRef = useRef<boolean>(false);
+  const queuedLiveProfileRef = useRef<Profile | null>(null);
+  const liveThrottleTimerRef = useRef<number | null>(null);
+  const lastLivePushTsRef = useRef<number>(0);
+  const masterPersistTimerRef = useRef<number | null>(null);
+  const masterLiveTimerRef = useRef<number | null>(null);
+  const lastMasterPushTsRef = useRef<number>(0);
+  const pendingMasterDbRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.style.fontSize = `${(16 * uiScale).toFixed(2)}px`;
@@ -302,6 +309,41 @@ export default function App() {
     [refreshAnalysis, routingStatus?.sampleRateHz],
   );
 
+  const dispatchLiveProfile = useCallback((profile: Profile) => {
+    queuedLiveProfileRef.current = profile;
+    const pump = () => {
+      if (liveProfileInFlightRef.current) return;
+      const next = queuedLiveProfileRef.current;
+      if (!next) return;
+      const now = performance.now();
+      const waitMs = 16 - (now - lastLivePushTsRef.current);
+      if (waitMs > 1) {
+        if (liveThrottleTimerRef.current === null) {
+          liveThrottleTimerRef.current = window.setTimeout(() => {
+            liveThrottleTimerRef.current = null;
+            pump();
+          }, waitMs);
+        }
+        return;
+      }
+      queuedLiveProfileRef.current = null;
+      liveProfileInFlightRef.current = true;
+      lastLivePushTsRef.current = now;
+      void api
+        .updateProfileLive(next)
+        .catch(() => {
+          // Final debounced saveProfile will surface validation error and rollback if invalid
+        })
+        .finally(() => {
+          liveProfileInFlightRef.current = false;
+          if (queuedLiveProfileRef.current) {
+            pump();
+          }
+        });
+    };
+    pump();
+  }, []);
+
   const commitProfileToBackend = useCallback(
     async (updated: Profile, debounceSave = false) => {
       // Read synchronous pre-update snapshot from ref (React 19 batches setState updaters asynchronously!)
@@ -324,7 +366,9 @@ export default function App() {
         saveTimerRef.current = null;
       }
       if (debounceSave) {
-        // Preserve earliest pre-drag rollback snapshot across rapid coalesced edits
+        // 1) Push IMMEDIATELY (leading-edge + 16 ms throttle, zero disk IO) for instant knob/EQ feel!
+        dispatchLiveProfile(updated);
+        // 2) Persist cleanly to disk 350 ms after dragging pauses (preserving earliest pre-drag rollback)
         const priorRollback = pendingSaveRef.current?.rollback ?? rollbackSnap;
         pendingSaveRef.current = { updated, rollback: priorRollback };
         saveTimerRef.current = window.setTimeout(() => {
@@ -334,14 +378,19 @@ export default function App() {
           if (job) {
             void flushProfileSave(job.updated, job.rollback);
           }
-        }, 70);
+        }, 350);
       } else {
+        queuedLiveProfileRef.current = null;
+        if (liveThrottleTimerRef.current !== null) {
+          window.clearTimeout(liveThrottleTimerRef.current);
+          liveThrottleTimerRef.current = null;
+        }
         const priorRollback = pendingSaveRef.current?.rollback ?? rollbackSnap;
         pendingSaveRef.current = null;
         await flushProfileSave(updated, priorRollback);
       }
     },
-    [flushProfileSave, refreshAnalysis, routingStatus?.sampleRateHz],
+    [dispatchLiveProfile, flushProfileSave, refreshAnalysis, routingStatus?.sampleRateHz],
   );
 
   const persistProfileEdit = useCallback(
@@ -419,6 +468,11 @@ export default function App() {
   }, []);
 
   const handleSwitchProfile = async (profileId: string) => {
+    queuedLiveProfileRef.current = null;
+    if (liveThrottleTimerRef.current !== null) {
+      window.clearTimeout(liveThrottleTimerRef.current);
+      liveThrottleTimerRef.current = null;
+    }
     try {
       const res = await api.switchProfile(profileId);
       setUndoStack([]);
@@ -568,13 +622,37 @@ export default function App() {
     setBoot((prev) =>
       prev ? { ...prev, workspace: { ...prev.workspace, masterGainDb: db } } : prev,
     );
-    if (masterGainTimerRef.current !== null) {
-      window.clearTimeout(masterGainTimerRef.current);
+    // Leading-edge + 16 ms throttle for instant zero-disk-IO audio fader tracking
+    pendingMasterDbRef.current = db;
+    const now = performance.now();
+    const waitMs = 16 - (now - lastMasterPushTsRef.current);
+    if (waitMs <= 1) {
+      if (masterLiveTimerRef.current !== null) {
+        window.clearTimeout(masterLiveTimerRef.current);
+        masterLiveTimerRef.current = null;
+      }
+      lastMasterPushTsRef.current = now;
+      pendingMasterDbRef.current = null;
+      void api.setMasterGainDb(db, false);
+    } else if (masterLiveTimerRef.current === null) {
+      masterLiveTimerRef.current = window.setTimeout(() => {
+        masterLiveTimerRef.current = null;
+        const latest = pendingMasterDbRef.current;
+        pendingMasterDbRef.current = null;
+        if (latest !== null) {
+          lastMasterPushTsRef.current = performance.now();
+          void api.setMasterGainDb(latest, false);
+        }
+      }, waitMs);
     }
-    masterGainTimerRef.current = window.setTimeout(() => {
-      masterGainTimerRef.current = null;
-      void api.setMasterGainDb(db);
-    }, 35);
+    // Persist workspace.json once after dragging stops
+    if (masterPersistTimerRef.current !== null) {
+      window.clearTimeout(masterPersistTimerRef.current);
+    }
+    masterPersistTimerRef.current = window.setTimeout(() => {
+      masterPersistTimerRef.current = null;
+      void api.setMasterGainDb(db, true);
+    }, 300);
   };
 
   const handleResetXruns = async () => {

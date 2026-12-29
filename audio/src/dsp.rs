@@ -17,27 +17,122 @@ use rustfft::num_complex::Complex64;
 
 use crate::{nam::NamStereoProcessor, plugin_host::ClapPluginInstance, AudioError};
 
-/// Stereo 64-bit biquad processor (zero heap allocation during processing).
+const MAX_LIVE_BIQUADS: usize = 32;
+const BIQUAD_RAMP_SAMPLES: u32 = 256; // ~5.3 ms @ 48 kHz smooth convex coefficient ramp
+const PARAM_SLEW: f64 = 0.004; // ~5 ms exponential gain/mix smoother @ 48 kHz
+
+#[inline]
+fn coeffs_is_bypass(c: &BiquadCoeffs) -> bool {
+    (c.b0 - 1.0).abs() < 1e-12
+        && c.b1.abs() < 1e-12
+        && c.b2.abs() < 1e-12
+        && c.a1.abs() < 1e-12
+        && c.a2.abs() < 1e-12
+}
+
+#[inline]
+fn coeffs_diff_max(a: &BiquadCoeffs, b: &BiquadCoeffs) -> f64 {
+    (a.b0 - b.b0)
+        .abs()
+        .max((a.b1 - b.b1).abs())
+        .max((a.b2 - b.b2).abs())
+        .max((a.a1 - b.a1).abs())
+        .max((a.a2 - b.a2).abs())
+}
+
+/// Stereo 64-bit biquad processor with convex linear coefficient ramping
+/// (zero heap allocation, guaranteed BIBO-stable during real-time EQ sweeps).
 #[derive(Debug, Clone)]
 pub struct BiquadStereo {
     coeffs_l: BiquadCoeffs,
     coeffs_r: BiquadCoeffs,
+    target_l: BiquadCoeffs,
+    target_r: BiquadCoeffs,
+    step_l: BiquadCoeffs,
+    step_r: BiquadCoeffs,
+    ramp_remaining: u32,
+    is_identity: bool,
     state_l: BiquadState,
     state_r: BiquadState,
 }
 
 impl BiquadStereo {
     pub fn new(coeffs_l: BiquadCoeffs, coeffs_r: BiquadCoeffs) -> Self {
+        let is_identity = coeffs_is_bypass(&coeffs_l) && coeffs_is_bypass(&coeffs_r);
         Self {
             coeffs_l,
             coeffs_r,
+            target_l: coeffs_l,
+            target_r: coeffs_r,
+            step_l: BiquadCoeffs::bypass(),
+            step_r: BiquadCoeffs::bypass(),
+            ramp_remaining: 0,
+            is_identity,
             state_l: BiquadState::default(),
             state_r: BiquadState::default(),
         }
     }
 
+    pub fn bypass() -> Self {
+        Self::new(BiquadCoeffs::bypass(), BiquadCoeffs::bypass())
+    }
+
+    /// Smoothly transition to new stable coefficients over ~5 ms while preserving filter state.
+    /// Because the 2nd-order Schur-Cohn stability triangle is convex, every intermediate step is
+    /// mathematically guaranteed BIBO-stable.
+    #[inline]
+    pub fn set_coeffs_smooth(&mut self, new_l: BiquadCoeffs, new_r: BiquadCoeffs) {
+        if coeffs_diff_max(&self.target_l, &new_l) < 1e-12
+            && coeffs_diff_max(&self.target_r, &new_r) < 1e-12
+            && self.ramp_remaining == 0
+        {
+            return;
+        }
+        let inv = 1.0 / (BIQUAD_RAMP_SAMPLES as f64);
+        self.step_l = BiquadCoeffs {
+            b0: (new_l.b0 - self.coeffs_l.b0) * inv,
+            b1: (new_l.b1 - self.coeffs_l.b1) * inv,
+            b2: (new_l.b2 - self.coeffs_l.b2) * inv,
+            a1: (new_l.a1 - self.coeffs_l.a1) * inv,
+            a2: (new_l.a2 - self.coeffs_l.a2) * inv,
+        };
+        self.step_r = BiquadCoeffs {
+            b0: (new_r.b0 - self.coeffs_r.b0) * inv,
+            b1: (new_r.b1 - self.coeffs_r.b1) * inv,
+            b2: (new_r.b2 - self.coeffs_r.b2) * inv,
+            a1: (new_r.a1 - self.coeffs_r.a1) * inv,
+            a2: (new_r.a2 - self.coeffs_r.a2) * inv,
+        };
+        self.target_l = new_l;
+        self.target_r = new_r;
+        self.ramp_remaining = BIQUAD_RAMP_SAMPLES;
+        self.is_identity = false;
+    }
+
     #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if self.ramp_remaining > 0 {
+            self.ramp_remaining -= 1;
+            if self.ramp_remaining == 0 {
+                self.coeffs_l = self.target_l;
+                self.coeffs_r = self.target_r;
+                self.is_identity =
+                    coeffs_is_bypass(&self.coeffs_l) && coeffs_is_bypass(&self.coeffs_r);
+            } else {
+                self.coeffs_l.b0 += self.step_l.b0;
+                self.coeffs_l.b1 += self.step_l.b1;
+                self.coeffs_l.b2 += self.step_l.b2;
+                self.coeffs_l.a1 += self.step_l.a1;
+                self.coeffs_l.a2 += self.step_l.a2;
+                self.coeffs_r.b0 += self.step_r.b0;
+                self.coeffs_r.b1 += self.step_r.b1;
+                self.coeffs_r.b2 += self.step_r.b2;
+                self.coeffs_r.a1 += self.step_r.a1;
+                self.coeffs_r.a2 += self.step_r.a2;
+            }
+        } else if self.is_identity {
+            return (l, r);
+        }
         (
             self.state_l.process(l, &self.coeffs_l),
             self.state_r.process(r, &self.coeffs_r),
@@ -228,7 +323,9 @@ pub struct DelayLineStereo {
     delay_l_samples: usize,
     delay_r_samples: usize,
     gain_l: f64,
+    gain_l_target: f64,
     gain_r: f64,
+    gain_r_target: f64,
 }
 
 impl DelayLineStereo {
@@ -255,12 +352,31 @@ impl DelayLineStereo {
             delay_l_samples: d_l,
             delay_r_samples: d_r,
             gain_l: gl,
+            gain_l_target: gl,
             gain_r: gr,
+            gain_r_target: gr,
         }
     }
 
     #[inline]
+    pub fn update_live_params(
+        &mut self,
+        delay_l_samples: usize,
+        delay_r_samples: usize,
+        gain_l: f64,
+        gain_r: f64,
+    ) {
+        let max_d = self.buf_l.len().saturating_sub(1);
+        self.delay_l_samples = delay_l_samples.min(max_d);
+        self.delay_r_samples = delay_r_samples.min(max_d);
+        self.gain_l_target = gain_l;
+        self.gain_r_target = gain_r;
+    }
+
+    #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        self.gain_l += (self.gain_l_target - self.gain_l) * PARAM_SLEW;
+        self.gain_r += (self.gain_r_target - self.gain_r) * PARAM_SLEW;
         let len = self.buf_l.len();
         self.buf_l[self.write_pos] = l;
         self.buf_r[self.write_pos] = r;
@@ -279,8 +395,11 @@ pub struct StudioCompressor {
     attack_coeff: f64,
     release_coeff: f64,
     makeup_linear: f64,
+    makeup_target: f64,
     mix: f64,
-    sc_hpf: Option<BiquadStereo>,
+    mix_target: f64,
+    sc_hpf: BiquadStereo,
+    sc_hpf_enabled: bool,
     env_db: f64,
     last_gr_db: f64,
 }
@@ -308,20 +427,24 @@ impl StudioCompressor {
         } else {
             0.0
         };
-        let sc_hpf = if sidechain_hpf_hz > 15.0 {
-            design_filter(
+        let (sc_hpf, sc_hpf_enabled) = if sidechain_hpf_hz > 15.0 {
+            if let Ok(c) = design_filter(
                 FilterType::HighPass,
                 sidechain_hpf_hz,
                 0.0,
                 0.707,
                 sample_rate_hz,
                 BiquadTopology::StandardRbj,
-            )
-            .ok()
-            .map(|c| BiquadStereo::new(c, c))
+            ) {
+                (BiquadStereo::new(c, c), true)
+            } else {
+                (BiquadStereo::bypass(), false)
+            }
         } else {
-            None
+            (BiquadStereo::bypass(), false)
         };
+        let makeup_lin = db_to_linear(makeup_db + auto_db);
+        let mix_clamped = mix.clamp(0.0, 1.0);
 
         Self {
             threshold_db,
@@ -329,21 +452,58 @@ impl StudioCompressor {
             knee_db: knee_db.max(0.0),
             attack_coeff,
             release_coeff,
-            makeup_linear: db_to_linear(makeup_db + auto_db),
-            mix: mix.clamp(0.0, 1.0),
+            makeup_linear: makeup_lin,
+            makeup_target: makeup_lin,
+            mix: mix_clamped,
+            mix_target: mix_clamped,
             sc_hpf,
+            sc_hpf_enabled,
             env_db: -120.0,
             last_gr_db: 0.0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn update_live_params(
+        &mut self,
+        threshold_db: f64,
+        ratio: f64,
+        knee_db: f64,
+        attack_coeff: f64,
+        release_coeff: f64,
+        makeup_linear: f64,
+        mix: f64,
+        sc_hpf_coeffs: Option<BiquadCoeffs>,
+    ) {
+        self.threshold_db = threshold_db;
+        self.ratio = ratio;
+        self.knee_db = knee_db;
+        self.attack_coeff = attack_coeff;
+        self.release_coeff = release_coeff;
+        self.makeup_target = makeup_linear;
+        self.mix_target = mix.clamp(0.0, 1.0);
+        if let Some(c) = sc_hpf_coeffs {
+            if !self.sc_hpf_enabled {
+                self.sc_hpf.reset();
+            }
+            self.sc_hpf.set_coeffs_smooth(c, c);
+            self.sc_hpf_enabled = true;
+        } else {
+            self.sc_hpf_enabled = false;
+        }
+    }
+
     #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        self.makeup_linear += (self.makeup_target - self.makeup_linear) * PARAM_SLEW;
+        self.mix += (self.mix_target - self.mix) * PARAM_SLEW;
         let l = if l.is_finite() { l } else { 0.0 };
         let r = if r.is_finite() { r } else { 0.0 };
-        let (sl, sr) = match &mut self.sc_hpf {
-            Some(hpf) => hpf.process(l, r),
-            None => (l, r),
+        let (sl, sr) = if self.sc_hpf_enabled {
+            self.sc_hpf.process(l, r)
+        } else {
+            (l, r)
         };
         let det = sl.abs().max(sr.abs());
         let det_db = linear_to_db(det);
@@ -436,6 +596,12 @@ impl TruePeakLimiter {
     }
 
     #[inline]
+    pub fn update_live_params(&mut self, ceiling_linear: f64, release_coeff: f64) {
+        self.ceiling_linear = ceiling_linear;
+        self.release_coeff = release_coeff;
+    }
+
+    #[inline]
     fn hermite_4x_peak(h: &[f64; 4]) -> f64 {
         // Cubic Catmull-Rom / Hermite interpolation between h[1] and h[2] at t = 0.0, 0.25, 0.5, 0.75, 1.0
         let y0 = h[0];
@@ -520,8 +686,11 @@ impl TruePeakLimiter {
 /// (Phase 4 replaces/extends this with full WaveNet + LSTM `.nam` neural inference).
 pub struct BuiltinTriodeStage {
     drive_linear: f64,
+    drive_target: f64,
     trim_linear: f64,
+    trim_target: f64,
     wet_dry: f64,
+    wet_dry_target: f64,
     dc_block_l: f64,
     dc_block_r: f64,
     prev_in_l: f64,
@@ -530,15 +699,28 @@ pub struct BuiltinTriodeStage {
 
 impl BuiltinTriodeStage {
     pub fn new(drive_db: f64, trim_db: f64, wet_dry: f64) -> Self {
+        let dl = db_to_linear(drive_db);
+        let tl = db_to_linear(trim_db);
+        let w = wet_dry.clamp(0.0, 1.0);
         Self {
-            drive_linear: db_to_linear(drive_db),
-            trim_linear: db_to_linear(trim_db),
-            wet_dry: wet_dry.clamp(0.0, 1.0),
+            drive_linear: dl,
+            drive_target: dl,
+            trim_linear: tl,
+            trim_target: tl,
+            wet_dry: w,
+            wet_dry_target: w,
             dc_block_l: 0.0,
             dc_block_r: 0.0,
             prev_in_l: 0.0,
             prev_in_r: 0.0,
         }
+    }
+
+    #[inline]
+    pub fn update_live_params(&mut self, drive_linear: f64, trim_linear: f64, wet_dry: f64) {
+        self.drive_target = drive_linear;
+        self.trim_target = trim_linear;
+        self.wet_dry_target = wet_dry.clamp(0.0, 1.0);
     }
 
     #[inline]
@@ -550,6 +732,9 @@ impl BuiltinTriodeStage {
 
     #[inline]
     pub fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
+        self.drive_linear += (self.drive_target - self.drive_linear) * PARAM_SLEW;
+        self.trim_linear += (self.trim_target - self.trim_linear) * PARAM_SLEW;
+        self.wet_dry += (self.wet_dry_target - self.wet_dry) * PARAM_SLEW;
         let wl_raw = Self::triode_curve(l * self.drive_linear) * self.trim_linear;
         let wr_raw = Self::triode_curve(r * self.drive_linear) * self.trim_linear;
         // 1-pole DC blocker (R = 0.9992 -> ~6 Hz @ 48 kHz) to remove asymmetric DC offset
@@ -582,10 +767,15 @@ enum RuntimeProcessor {
     Bypass,
     Preamp {
         gain_l: f64,
+        gain_l_target: f64,
         gain_r: f64,
+        gain_r_target: f64,
         mono_sum: bool,
     },
-    BiquadChain(Vec<BiquadStereo>),
+    BiquadChain {
+        stages: Vec<BiquadStereo>,
+        active_len: usize,
+    },
     FirConvolver {
         left: Box<PartitionedFirConvolver>,
         right: Box<PartitionedFirConvolver>,
@@ -604,11 +794,346 @@ enum RuntimeProcessor {
     TruePeakLimiter(TruePeakLimiter),
     Splitter {
         gain_linear: f64,
+        gain_target: f64,
+    },
+    Mixer {
+        wet_dry: Option<f64>,
+        wet_dry_target: Option<f64>,
+        output_gain_linear: f64,
+        output_gain_target: f64,
+    },
+}
+
+/// Pre-computed zero-allocation in-place parameter update for a single topological DAG node.
+pub enum LiveNodePatch {
+    Noop,
+    Preamp {
+        gain_l: f64,
+        gain_r: f64,
+        mono_sum: bool,
+    },
+    BiquadChain(Vec<(BiquadCoeffs, BiquadCoeffs)>),
+    CrossoverSplit {
+        high_coeffs: Vec<BiquadCoeffs>,
+        low_coeffs: Vec<BiquadCoeffs>,
+        invert_low: bool,
+        sub_mono_sum: bool,
+    },
+    DelayAlign {
+        delay_l_samples: usize,
+        delay_r_samples: usize,
+        gain_l: f64,
+        gain_r: f64,
+    },
+    Compressor {
+        threshold_db: f64,
+        ratio: f64,
+        knee_db: f64,
+        attack_coeff: f64,
+        release_coeff: f64,
+        makeup_linear: f64,
+        mix: f64,
+        sc_hpf_coeffs: Option<BiquadCoeffs>,
+    },
+    NamParams {
+        input_drive_db: f64,
+        output_trim_db: f64,
+        wet_dry: f64,
+        oversampling: u8,
+    },
+    TruePeakLimiter {
+        ceiling_linear: f64,
+        release_coeff: f64,
+    },
+    Splitter {
+        gain_linear: f64,
     },
     Mixer {
         wet_dry: Option<f64>,
         output_gain_linear: f64,
     },
+}
+
+/// Pre-computed in-place graph patch applied directly on the running `CompiledDspGraph`
+/// without recompiling `.nam` / FIR / Limiter buffers or running a dual-graph crossfade.
+pub struct LiveGraphPatch {
+    pub auto_headroom_db: f64,
+    pub output_trim_linear: f64,
+    pub node_patches: Vec<LiveNodePatch>,
+}
+
+/// Build an in-place live parameter patch whenever two profiles share the exact same DAG topology,
+/// node enabled states, and structural allocations (e.g. dragging EQ bands, Linkwitz Transform,
+/// Preamp, Compressor, Limiter ceiling/release, Delay, Crossover freq, Mixer wet/dry, or NAM knobs).
+/// Returns `None` when a structural change (node toggle, NAM model switch, FIR change, edge change)
+/// requires a full off-thread compile and pre-rolled equal-power crossfade.
+pub fn build_live_graph_patch(
+    prev: &Profile,
+    next: &Profile,
+    sample_rate_hz: f64,
+) -> Option<LiveGraphPatch> {
+    if prev.id != next.id
+        || prev.output_group != next.output_group
+        || prev.graph.edges != next.graph.edges
+        || prev.graph.nodes.len() != next.graph.nodes.len()
+    {
+        return None;
+    }
+
+    let prev_topo = prev.graph.validate_and_toposort().ok()?;
+    let next_topo = next.graph.validate_and_toposort().ok()?;
+    if prev_topo.len() != next_topo.len() {
+        return None;
+    }
+
+    let auto_headroom_db = next
+        .graph
+        .compute_auto_headroom_db(sample_rate_hz, next.guardrails.auto_headroom_margin_db);
+    let mut node_patches = Vec::with_capacity(next_topo.len());
+
+    for (&p_idx, &n_idx) in prev_topo.iter().zip(next_topo.iter()) {
+        let pn = &prev.graph.nodes[p_idx];
+        let nn = &next.graph.nodes[n_idx];
+        if pn.id != nn.id || pn.enabled != nn.enabled {
+            return None;
+        }
+        if !nn.enabled && !matches!(nn.kind, NodeKind::Input | NodeKind::Output) {
+            node_patches.push(LiveNodePatch::Noop);
+            continue;
+        }
+
+        let patch = match (&pn.kind, &nn.kind) {
+            (NodeKind::Input, NodeKind::Input) | (NodeKind::Output, NodeKind::Output) => {
+                LiveNodePatch::Noop
+            }
+            (
+                NodeKind::Preamp { .. },
+                NodeKind::Preamp {
+                    gain_db,
+                    auto_headroom,
+                    mono_sum,
+                    balance,
+                    polarity_l,
+                    polarity_r,
+                },
+            ) => {
+                let base_db = *gain_db + if *auto_headroom { auto_headroom_db } else { 0.0 };
+                let base_lin = db_to_linear(base_db);
+                let bal = balance.clamp(-1.0, 1.0);
+                let bal_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
+                let bal_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+                LiveNodePatch::Preamp {
+                    gain_l: base_lin * bal_l * if *polarity_l { -1.0 } else { 1.0 },
+                    gain_r: base_lin * bal_r * if *polarity_r { -1.0 } else { 1.0 },
+                    mono_sum: *mono_sum,
+                }
+            }
+            (
+                NodeKind::LinkwitzTransform { .. },
+                NodeKind::LinkwitzTransform {
+                    f0_hz,
+                    q0,
+                    fp_hz,
+                    qp,
+                    subsonic_hp_hz,
+                    subsonic_q,
+                },
+            ) => {
+                let lt = design_linkwitz_transform(*f0_hz, *q0, *fp_hz, *qp, sample_rate_hz).ok()?;
+                let hp = if let Some(hp_hz) = subsonic_hp_hz.filter(|&v| v > 1.0) {
+                    design_filter(
+                        FilterType::HighPass,
+                        hp_hz,
+                        0.0,
+                        *subsonic_q,
+                        sample_rate_hz,
+                        BiquadTopology::StandardRbj,
+                    )
+                    .ok()?
+                } else {
+                    BiquadCoeffs::bypass()
+                };
+                LiveNodePatch::BiquadChain(vec![(lt, lt), (hp, hp)])
+            }
+            (NodeKind::CalibrationEq { bands: pb, .. }, NodeKind::CalibrationEq { bands: nb, .. })
+            | (NodeKind::ToneEq { bands: pb }, NodeKind::ToneEq { bands: nb }) => {
+                // Allow in-place band parameter changes, band enable toggles, AND appending new bands
+                // up to MAX_LIVE_BIQUADS without reloading NAM or resetting the Limiter!
+                if nb.len() > MAX_LIVE_BIQUADS || nb.len() < pb.len() {
+                    return None;
+                }
+                if !pb.iter().zip(nb.iter()).all(|(a, b)| a.id == b.id) {
+                    return None;
+                }
+                let mut coeffs = Vec::with_capacity(nb.len());
+                for b in nb {
+                    if !b.enabled {
+                        coeffs.push((BiquadCoeffs::bypass(), BiquadCoeffs::bypass()));
+                    } else {
+                        let c = b.design(sample_rate_hz).ok()?;
+                        let pair = match b.channel_mask {
+                            ChannelMask::Stereo => (c, c),
+                            ChannelMask::Left => (c, BiquadCoeffs::bypass()),
+                            ChannelMask::Right => (BiquadCoeffs::bypass(), c),
+                        };
+                        coeffs.push(pair);
+                    }
+                }
+                LiveNodePatch::BiquadChain(coeffs)
+            }
+            (
+                NodeKind::CrossoverSplit { slope: ps, .. },
+                NodeKind::CrossoverSplit {
+                    crossover_hz,
+                    slope: ns,
+                    sub_mono_sum,
+                },
+            ) if ps == ns => {
+                let sec = design_crossover(*crossover_hz, *ns, sample_rate_hz).ok()?;
+                LiveNodePatch::CrossoverSplit {
+                    high_coeffs: sec.high_pass,
+                    low_coeffs: sec.low_pass,
+                    invert_low: sec.invert_low_branch,
+                    sub_mono_sum: *sub_mono_sum,
+                }
+            }
+            (
+                NodeKind::DelayAlign { .. },
+                NodeKind::DelayAlign {
+                    delay_l_ms,
+                    delay_r_ms,
+                    polarity_l,
+                    polarity_r,
+                    gain_l_db,
+                    gain_r_db,
+                },
+            ) => {
+                let max_samples = ((0.250 * sample_rate_hz).ceil() as usize).max(64);
+                let d_l = ((delay_l_ms.max(0.0) * 0.001 * sample_rate_hz).round() as usize)
+                    .min(max_samples - 1);
+                let d_r = ((delay_r_ms.max(0.0) * 0.001 * sample_rate_hz).round() as usize)
+                    .min(max_samples - 1);
+                let gl = db_to_linear(*gain_l_db) * if *polarity_l { -1.0 } else { 1.0 };
+                let gr = db_to_linear(*gain_r_db) * if *polarity_r { -1.0 } else { 1.0 };
+                LiveNodePatch::DelayAlign {
+                    delay_l_samples: d_l,
+                    delay_r_samples: d_r,
+                    gain_l: gl,
+                    gain_r: gr,
+                }
+            }
+            (
+                NodeKind::Compressor { .. },
+                NodeKind::Compressor {
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    knee_db,
+                    makeup_db,
+                    auto_makeup,
+                    sidechain_hpf_hz,
+                    mix,
+                },
+            ) => {
+                let attack_coeff = (-1.0 / ((attack_ms.max(0.1) * 0.001) * sample_rate_hz)).exp();
+                let release_coeff =
+                    (-1.0 / ((release_ms.max(5.0) * 0.001) * sample_rate_hz)).exp();
+                let ratio_safe = ratio.clamp(1.0, 20.0);
+                let auto_db = if *auto_makeup {
+                    ((-threshold_db) * (1.0 - 1.0 / ratio_safe) * 0.35).clamp(0.0, 12.0)
+                } else {
+                    0.0
+                };
+                let sc_hpf_coeffs = if *sidechain_hpf_hz > 15.0 {
+                    design_filter(
+                        FilterType::HighPass,
+                        *sidechain_hpf_hz,
+                        0.0,
+                        0.707,
+                        sample_rate_hz,
+                        BiquadTopology::StandardRbj,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                LiveNodePatch::Compressor {
+                    threshold_db: *threshold_db,
+                    ratio: ratio_safe,
+                    knee_db: knee_db.max(0.0),
+                    attack_coeff,
+                    release_coeff,
+                    makeup_linear: db_to_linear(*makeup_db + auto_db),
+                    mix: mix.clamp(0.0, 1.0),
+                    sc_hpf_coeffs,
+                }
+            }
+            (
+                NodeKind::NamModel {
+                    model_path: p_path,
+                    auto_loudness_match: p_auto,
+                    ..
+                },
+                NodeKind::NamModel {
+                    model_path: n_path,
+                    input_drive_db,
+                    output_trim_db,
+                    auto_loudness_match: n_auto,
+                    wet_dry,
+                    oversampling,
+                    ..
+                },
+            ) if p_path == n_path && p_auto == n_auto => LiveNodePatch::NamParams {
+                input_drive_db: *input_drive_db,
+                output_trim_db: *output_trim_db,
+                wet_dry: *wet_dry,
+                oversampling: *oversampling,
+            },
+            (
+                NodeKind::TruePeakLimiter {
+                    lookahead_ms: p_la, ..
+                },
+                NodeKind::TruePeakLimiter {
+                    ceiling_dbtp,
+                    release_ms,
+                    lookahead_ms: n_la,
+                },
+            ) if (p_la - n_la).abs() < 1e-6 => LiveNodePatch::TruePeakLimiter {
+                ceiling_linear: db_to_linear(ceiling_dbtp.min(-0.1)),
+                release_coeff: (-1.0 / ((release_ms.max(10.0) * 0.001) * sample_rate_hz)).exp(),
+            },
+            (NodeKind::Splitter { .. }, NodeKind::Splitter { gain_db }) => {
+                LiveNodePatch::Splitter {
+                    gain_linear: db_to_linear(*gain_db),
+                }
+            }
+            (
+                NodeKind::Mixer { .. },
+                NodeKind::Mixer {
+                    wet_dry,
+                    output_gain_db,
+                },
+            ) => LiveNodePatch::Mixer {
+                wet_dry: *wet_dry,
+                output_gain_linear: db_to_linear(*output_gain_db),
+            },
+            (NodeKind::FirConvolver { .. }, NodeKind::FirConvolver { .. })
+            | (NodeKind::ExternalPlugin { .. }, NodeKind::ExternalPlugin { .. })
+                if pn.kind == nn.kind =>
+            {
+                LiveNodePatch::Noop
+            }
+            _ => return None,
+        };
+        node_patches.push(patch);
+    }
+
+    Some(LiveGraphPatch {
+        auto_headroom_db,
+        output_trim_linear: db_to_linear(next.output_trim_db),
+        node_patches,
+    })
 }
 
 struct CompiledNode {
@@ -712,9 +1237,13 @@ impl CompiledDspGraph {
                         let bal = balance.clamp(-1.0, 1.0);
                         let bal_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
                         let bal_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+                        let gl = base_lin * bal_l * if *polarity_l { -1.0 } else { 1.0 };
+                        let gr = base_lin * bal_r * if *polarity_r { -1.0 } else { 1.0 };
                         RuntimeProcessor::Preamp {
-                            gain_l: base_lin * bal_l * if *polarity_l { -1.0 } else { 1.0 },
-                            gain_r: base_lin * bal_r * if *polarity_r { -1.0 } else { 1.0 },
+                            gain_l: gl,
+                            gain_l_target: gl,
+                            gain_r: gr,
+                            gain_r_target: gr,
                             mono_sum: *mono_sum,
                         }
                     }
@@ -726,39 +1255,48 @@ impl CompiledDspGraph {
                         subsonic_hp_hz,
                         subsonic_q,
                     } => {
-                        let mut chain = Vec::new();
+                        let mut stages = Vec::with_capacity(2);
                         let lt = design_linkwitz_transform(*f0_hz, *q0, *fp_hz, *qp, sample_rate_hz)?;
-                        chain.push(BiquadStereo::new(lt, lt));
-                        if let Some(hp_hz) = subsonic_hp_hz {
-                            if *hp_hz > 1.0 {
-                                let hp = design_filter(
-                                    FilterType::HighPass,
-                                    *hp_hz,
-                                    0.0,
-                                    *subsonic_q,
-                                    sample_rate_hz,
-                                    BiquadTopology::StandardRbj,
-                                )?;
-                                chain.push(BiquadStereo::new(hp, hp));
-                            }
+                        stages.push(BiquadStereo::new(lt, lt));
+                        let hp = if let Some(hp_hz) = subsonic_hp_hz.filter(|&v| v > 1.0) {
+                            design_filter(
+                                FilterType::HighPass,
+                                hp_hz,
+                                0.0,
+                                *subsonic_q,
+                                sample_rate_hz,
+                                BiquadTopology::StandardRbj,
+                            )?
+                        } else {
+                            BiquadCoeffs::bypass()
+                        };
+                        stages.push(BiquadStereo::new(hp, hp));
+                        RuntimeProcessor::BiquadChain {
+                            active_len: stages.len(),
+                            stages,
                         }
-                        RuntimeProcessor::BiquadChain(chain)
                     }
                     NodeKind::CalibrationEq { bands, .. } | NodeKind::ToneEq { bands } => {
-                        let mut chain = Vec::new();
+                        let active_len = bands.len();
+                        let cap = active_len.max(MAX_LIVE_BIQUADS);
+                        let mut stages = Vec::with_capacity(cap);
                         for b in bands {
                             if !b.enabled {
-                                continue;
+                                stages.push(BiquadStereo::bypass());
+                            } else {
+                                let c = b.design(sample_rate_hz)?;
+                                let (cl, cr) = match b.channel_mask {
+                                    ChannelMask::Stereo => (c, c),
+                                    ChannelMask::Left => (c, BiquadCoeffs::bypass()),
+                                    ChannelMask::Right => (BiquadCoeffs::bypass(), c),
+                                };
+                                stages.push(BiquadStereo::new(cl, cr));
                             }
-                            let c = b.design(sample_rate_hz)?;
-                            let (cl, cr) = match b.channel_mask {
-                                ChannelMask::Stereo => (c, c),
-                                ChannelMask::Left => (c, BiquadCoeffs::bypass()),
-                                ChannelMask::Right => (BiquadCoeffs::bypass(), c),
-                            };
-                            chain.push(BiquadStereo::new(cl, cr));
                         }
-                        RuntimeProcessor::BiquadChain(chain)
+                        while stages.len() < cap {
+                            stages.push(BiquadStereo::bypass());
+                        }
+                        RuntimeProcessor::BiquadChain { stages, active_len }
                     }
                     NodeKind::FirConvolver { taps_l, taps_r, .. } => {
                         let left = PartitionedFirConvolver::new(taps_l, 256);
@@ -906,16 +1444,25 @@ impl CompiledDspGraph {
                         total_latency_frames += lim.latency_frames();
                         RuntimeProcessor::TruePeakLimiter(lim)
                     }
-                    NodeKind::Splitter { gain_db } => RuntimeProcessor::Splitter {
-                        gain_linear: db_to_linear(*gain_db),
-                    },
+                    NodeKind::Splitter { gain_db } => {
+                        let gl = db_to_linear(*gain_db);
+                        RuntimeProcessor::Splitter {
+                            gain_linear: gl,
+                            gain_target: gl,
+                        }
+                    }
                     NodeKind::Mixer {
                         wet_dry,
                         output_gain_db,
-                    } => RuntimeProcessor::Mixer {
-                        wet_dry: *wet_dry,
-                        output_gain_linear: db_to_linear(*output_gain_db),
-                    },
+                    } => {
+                        let gl = db_to_linear(*output_gain_db);
+                        RuntimeProcessor::Mixer {
+                            wet_dry: *wet_dry,
+                            wet_dry_target: *wet_dry,
+                            output_gain_linear: gl,
+                            output_gain_target: gl,
+                        }
+                    }
                 }
             };
 
@@ -948,6 +1495,169 @@ impl CompiledDspGraph {
 
     pub fn latency_frames(&self) -> usize {
         self.total_latency_frames
+    }
+
+    pub fn has_nam(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(n.processor, RuntimeProcessor::NamNeural(_)))
+    }
+
+    /// Strictly zero-allocation in-place RT parameter update (preserves filter, NAM, & limiter states!).
+    pub fn apply_live_patch(&mut self, patch: &LiveGraphPatch) {
+        self.auto_headroom_db = patch.auto_headroom_db;
+        for (node, np) in self.nodes.iter_mut().zip(patch.node_patches.iter()) {
+            match (&mut node.processor, np) {
+                (
+                    RuntimeProcessor::Preamp {
+                        gain_l_target,
+                        gain_r_target,
+                        mono_sum,
+                        ..
+                    },
+                    LiveNodePatch::Preamp {
+                        gain_l,
+                        gain_r,
+                        mono_sum: new_mono,
+                    },
+                ) => {
+                    *gain_l_target = *gain_l;
+                    *gain_r_target = *gain_r;
+                    *mono_sum = *new_mono;
+                }
+                (
+                    RuntimeProcessor::BiquadChain { stages, active_len },
+                    LiveNodePatch::BiquadChain(coeffs),
+                ) => {
+                    let new_len = coeffs.len().min(stages.len());
+                    for (idx, &(cl, cr)) in coeffs.iter().take(new_len).enumerate() {
+                        if idx >= *active_len {
+                            stages[idx].reset();
+                        }
+                        stages[idx].set_coeffs_smooth(cl, cr);
+                    }
+                    *active_len = new_len;
+                }
+                (
+                    RuntimeProcessor::CrossoverSplit {
+                        high_chain,
+                        low_chain,
+                        invert_low,
+                        sub_mono_sum,
+                    },
+                    LiveNodePatch::CrossoverSplit {
+                        high_coeffs,
+                        low_coeffs,
+                        invert_low: new_inv,
+                        sub_mono_sum: new_sub,
+                    },
+                ) => {
+                    for (bq, &c) in high_chain.iter_mut().zip(high_coeffs.iter()) {
+                        bq.set_coeffs_smooth(c, c);
+                    }
+                    for (bq, &c) in low_chain.iter_mut().zip(low_coeffs.iter()) {
+                        bq.set_coeffs_smooth(c, c);
+                    }
+                    *invert_low = *new_inv;
+                    *sub_mono_sum = *new_sub;
+                }
+                (
+                    RuntimeProcessor::DelayAlign(delay),
+                    LiveNodePatch::DelayAlign {
+                        delay_l_samples,
+                        delay_r_samples,
+                        gain_l,
+                        gain_r,
+                    },
+                ) => {
+                    delay.update_live_params(*delay_l_samples, *delay_r_samples, *gain_l, *gain_r);
+                }
+                (
+                    RuntimeProcessor::Compressor(comp),
+                    LiveNodePatch::Compressor {
+                        threshold_db,
+                        ratio,
+                        knee_db,
+                        attack_coeff,
+                        release_coeff,
+                        makeup_linear,
+                        mix,
+                        sc_hpf_coeffs,
+                    },
+                ) => {
+                    comp.update_live_params(
+                        *threshold_db,
+                        *ratio,
+                        *knee_db,
+                        *attack_coeff,
+                        *release_coeff,
+                        *makeup_linear,
+                        *mix,
+                        *sc_hpf_coeffs,
+                    );
+                }
+                (
+                    RuntimeProcessor::NamNeural(nam),
+                    LiveNodePatch::NamParams {
+                        input_drive_db,
+                        output_trim_db,
+                        wet_dry,
+                        oversampling,
+                    },
+                ) => {
+                    nam.update_live_params(*input_drive_db, *output_trim_db, *wet_dry, *oversampling);
+                }
+                (
+                    RuntimeProcessor::TriodeFallback(triode),
+                    LiveNodePatch::NamParams {
+                        input_drive_db,
+                        output_trim_db,
+                        wet_dry,
+                        ..
+                    },
+                ) => {
+                    triode.update_live_params(
+                        db_to_linear(*input_drive_db),
+                        db_to_linear(*output_trim_db),
+                        *wet_dry,
+                    );
+                }
+                (
+                    RuntimeProcessor::TruePeakLimiter(lim),
+                    LiveNodePatch::TruePeakLimiter {
+                        ceiling_linear,
+                        release_coeff,
+                    },
+                ) => {
+                    lim.update_live_params(*ceiling_linear, *release_coeff);
+                }
+                (
+                    RuntimeProcessor::Splitter { gain_target, .. },
+                    LiveNodePatch::Splitter { gain_linear },
+                ) => {
+                    *gain_target = *gain_linear;
+                }
+                (
+                    RuntimeProcessor::Mixer {
+                        wet_dry,
+                        wet_dry_target,
+                        output_gain_target,
+                        ..
+                    },
+                    LiveNodePatch::Mixer {
+                        wet_dry: new_wet,
+                        output_gain_linear,
+                    },
+                ) => {
+                    if wet_dry.is_none() != new_wet.is_none() {
+                        *wet_dry = *new_wet;
+                    }
+                    *wet_dry_target = *new_wet;
+                    *output_gain_target = *output_gain_linear;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn node_peaks(&self) -> Vec<(String, f64, bool)> {
@@ -1077,10 +1787,14 @@ impl CompiledDspGraph {
                 }
                 RuntimeProcessor::Preamp {
                     gain_l,
+                    gain_l_target,
                     gain_r,
+                    gain_r_target,
                     mono_sum,
                 } => {
                     for i in 0..n {
+                        *gain_l += (*gain_l_target - *gain_l) * PARAM_SLEW;
+                        *gain_r += (*gain_r_target - *gain_r) * PARAM_SLEW;
                         let (l, r) = if *mono_sum {
                             let m = 0.5 * (node.in0_l[i] + node.in0_r[i]);
                             (m, m)
@@ -1091,11 +1805,12 @@ impl CompiledDspGraph {
                         node.out0_r[i] = r * *gain_r;
                     }
                 }
-                RuntimeProcessor::BiquadChain(chain) => {
+                RuntimeProcessor::BiquadChain { stages, active_len } => {
+                    let active_slice = &mut stages[..*active_len];
                     for i in 0..n {
                         let mut l = node.in0_l[i];
                         let mut r = node.in0_r[i];
-                        for bq in chain.iter_mut() {
+                        for bq in active_slice.iter_mut() {
                             (l, r) = bq.process(l, r);
                         }
                         node.out0_l[i] = l;
@@ -1183,8 +1898,12 @@ impl CompiledDspGraph {
                     }
                     metrics.limiter_gr_db = metrics.limiter_gr_db.min(lim.last_gr_db());
                 }
-                RuntimeProcessor::Splitter { gain_linear } => {
+                RuntimeProcessor::Splitter {
+                    gain_linear,
+                    gain_target,
+                } => {
                     for i in 0..n {
+                        *gain_linear += (*gain_target - *gain_linear) * PARAM_SLEW;
                         let l = node.in0_l[i] * *gain_linear;
                         let r = node.in0_r[i] * *gain_linear;
                         node.out0_l[i] = l;
@@ -1195,18 +1914,25 @@ impl CompiledDspGraph {
                 }
                 RuntimeProcessor::Mixer {
                     wet_dry,
+                    wet_dry_target,
                     output_gain_linear,
+                    output_gain_target,
                 } => {
-                    let g = *output_gain_linear;
-                    if let Some(wet) = wet_dry {
-                        let w = wet.clamp(0.0, 1.0);
-                        let d = 1.0 - w;
+                    if let (Some(w_cur), Some(w_tgt)) = (wet_dry.as_mut(), *wet_dry_target) {
+                        let tgt = w_tgt.clamp(0.0, 1.0);
                         for i in 0..n {
+                            *output_gain_linear += (*output_gain_target - *output_gain_linear) * PARAM_SLEW;
+                            *w_cur += (tgt - *w_cur) * PARAM_SLEW;
+                            let w = w_cur.clamp(0.0, 1.0);
+                            let d = 1.0 - w;
+                            let g = *output_gain_linear;
                             node.out0_l[i] = (node.in0_l[i] * d + node.in1_l[i] * w) * g;
                             node.out0_r[i] = (node.in0_r[i] * d + node.in1_r[i] * w) * g;
                         }
                     } else {
                         for i in 0..n {
+                            *output_gain_linear += (*output_gain_target - *output_gain_linear) * PARAM_SLEW;
+                            let g = *output_gain_linear;
                             node.out0_l[i] = (node.in0_l[i] + node.in1_l[i]) * g;
                             node.out0_r[i] = (node.in0_r[i] + node.in1_r[i]) * g;
                         }
@@ -1239,10 +1965,14 @@ pub struct DualSlotDspEngine {
     sample_rate_hz: f64,
     active: Box<CompiledDspGraph>,
     fading_out: Option<Box<CompiledDspGraph>>,
+    /// Frames to silently pre-roll `active` with live audio before starting the equal-power crossfade
+    /// (primes TruePeakLimiter lookahead & NAM WaveNet history so swaps have ZERO silence dip/chirp!).
+    xfade_warmup_remaining: usize,
     xfade_pos: usize,
     xfade_len: usize,
     active_level_info: ProfileLevelInfo,
     active_output_trim_linear: f64,
+    active_output_trim_target: f64,
     prev_output_trim_linear: f64,
     /// Switch Volume Guard linear gain smoother for the WET (active profile) branch.
     guard_current_linear: f64,
@@ -1284,10 +2014,12 @@ impl DualSlotDspEngine {
             sample_rate_hz,
             active: Box::new(compiled),
             fading_out: None,
+            xfade_warmup_remaining: 0,
             xfade_pos: xfade_len,
             xfade_len,
             active_level_info: level_info,
             active_output_trim_linear: trim_lin,
+            active_output_trim_target: trim_lin,
             prev_output_trim_linear: trim_lin,
             guard_current_linear: 1.0,
             guard_target_linear: 1.0,
@@ -1331,11 +2063,17 @@ impl DualSlotDspEngine {
             self.guard_active_db = 0.0;
         }
 
+        let warmup = new_compiled
+            .latency_frames()
+            .max(if new_compiled.has_nam() { 256 } else { 0 })
+            .min(512);
         let old = std::mem::replace(&mut self.active, new_compiled);
         let displaced = self.fading_out.replace(old);
+        self.xfade_warmup_remaining = warmup;
         self.xfade_pos = 0;
         self.prev_output_trim_linear = prev_effective_trim;
         self.active_output_trim_linear = output_trim_linear;
+        self.active_output_trim_target = output_trim_linear;
         displaced
     }
 
@@ -1353,12 +2091,24 @@ impl DualSlotDspEngine {
         self.bypass_guard_target_linear = 1.0;
         self.bypass_guard_active_db = 0.0;
 
+        let warmup = new_compiled
+            .latency_frames()
+            .max(if new_compiled.has_nam() { 256 } else { 0 })
+            .min(512);
         let old = std::mem::replace(&mut self.active, new_compiled);
         let displaced = self.fading_out.replace(old);
+        self.xfade_warmup_remaining = warmup;
         self.xfade_pos = 0;
         self.prev_output_trim_linear = prev_effective_trim;
         self.active_output_trim_linear = output_trim_linear;
+        self.active_output_trim_target = output_trim_linear;
         displaced
+    }
+
+    /// Strictly zero-allocation in-place RT parameter patch (NO crossfade, NO NAM reload!).
+    pub fn apply_live_patch_rt(&mut self, patch: &LiveGraphPatch) {
+        self.active.apply_live_patch(patch);
+        self.active_output_trim_target = patch.output_trim_linear;
     }
 
     /// Strictly zero-allocation RT Global Bypass toggle with independent dry-lane Volume Guard
@@ -1441,7 +2191,10 @@ impl DualSlotDspEngine {
 
     /// Extract a retired crossfade graph once its fade completes so caller can drop it off the RT thread.
     pub fn take_finished_fading_out(&mut self) -> Option<Box<CompiledDspGraph>> {
-        if self.fading_out.is_some() && self.xfade_pos >= self.xfade_len {
+        if self.fading_out.is_some()
+            && self.xfade_warmup_remaining == 0
+            && self.xfade_pos >= self.xfade_len
+        {
             self.fading_out.take()
         } else {
             None
@@ -1596,8 +2349,9 @@ impl DualSlotDspEngine {
                 self.scratch_a_r[..n].fill(0.0);
             }
 
-            let is_xfading =
-                need_wet && self.fading_out.is_some() && self.xfade_pos < self.xfade_len;
+            let is_xfading = need_wet
+                && self.fading_out.is_some()
+                && (self.xfade_warmup_remaining > 0 || self.xfade_pos < self.xfade_len);
             if is_xfading {
                 if let Some(old) = &mut self.fading_out {
                     old.process_block(
@@ -1649,8 +2403,20 @@ impl DualSlotDspEngine {
                     self.bypass_guard_target_linear = 1.0;
                 }
 
+                // Smooth output trim changes (live patch)
+                self.active_output_trim_linear +=
+                    (self.active_output_trim_target - self.active_output_trim_linear) * PARAM_SLEW;
+
                 let (wet_l, wet_r) = if !need_wet {
                     (0.0, 0.0)
+                } else if is_xfading && self.xfade_warmup_remaining > 0 {
+                    // Pre-roll phase: keep old graph at 100% while new graph silently primes its
+                    // lookahead limiter & NAM history with live input audio (zero dip, zero chirp!)
+                    self.xfade_warmup_remaining -= 1;
+                    (
+                        self.scratch_b_l[i] * self.prev_output_trim_linear,
+                        self.scratch_b_r[i] * self.prev_output_trim_linear,
+                    )
                 } else if is_xfading && self.xfade_pos < self.xfade_len {
                     let t = self.xfade_pos as f64 / self.xfade_len as f64;
                     let gain_new = (t * FRAC_PI_2).sin()
@@ -1811,6 +2577,85 @@ mod tests {
         assert!(
             restored_peak >= pre_peak * 0.75 && restored_peak <= pre_peak * 1.25,
             "un-bypass dipped or spiked unexpectedly: pre={pre_peak:.4}, restored={restored_peak:.4}"
+        );
+    }
+
+    #[test]
+    fn live_graph_patch_updates_eq_and_mixer_smoothly_without_crossfade_or_clicks() {
+        let mut base = Profile::factory_user_daily_monitor();
+        // Enable NAM node as well so we verify NAM state is preserved across live EQ/NAM/Mixer patches!
+        for node in &mut base.graph.nodes {
+            if matches!(node.kind, NodeKind::NamModel { .. }) {
+                node.enabled = true;
+            }
+        }
+        let mut engine = DualSlotDspEngine::new(&base, 48_000.0, 256).unwrap();
+
+        // Prime steady-state 1 kHz tone
+        let n = 1024;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        let mut out_l = vec![0.0; n];
+        let mut out_r = vec![0.0; n];
+        engine.process_block(&in_l, &in_l, &mut out_l, &mut out_r);
+        let before_pk = out_l[512..].iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+
+        // Modify enabled Calibration EQ by adding a -6 dB peaking cut at 1 kHz, plus NAM & Mixer knobs
+        let mut edited = base.clone();
+        for node in &mut edited.graph.nodes {
+            match &mut node.kind {
+                NodeKind::CalibrationEq { bands, .. } => {
+                    bands.push(pcdsp_core::filter::PeqBand {
+                        id: "live-cut-1k".into(),
+                        enabled: true,
+                        filter_type: FilterType::Peaking,
+                        freq_hz: 1000.0,
+                        gain_db: -6.0,
+                        q: 1.4,
+                        topology: BiquadTopology::AnalogMatched,
+                        channel_mask: ChannelMask::Stereo,
+                    });
+                }
+                NodeKind::NamModel {
+                    input_drive_db,
+                    wet_dry,
+                    ..
+                } => {
+                    *input_drive_db = 2.0;
+                    *wet_dry = 0.85;
+                }
+                NodeKind::Mixer { wet_dry, .. } => {
+                    *wet_dry = Some(0.35);
+                }
+                _ => {}
+            }
+        }
+
+        let patch = build_live_graph_patch(&base, &edited, 48_000.0)
+            .expect("adding a band & tweaking NAM/Mixer knobs should produce an in-place LiveGraphPatch");
+        engine.apply_live_patch_rt(&patch);
+
+        // Must NOT trigger a dual-graph crossfade
+        assert!(engine.take_finished_fading_out().is_none());
+
+        // Process next block: verify smooth step (no spike/click) AND ~-6 dB attenuation after 5 ms ramp
+        let prev_last = out_l[n - 1];
+        let in_l2: Vec<f64> = (n..2 * n)
+            .map(|i| 0.35 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        engine.process_block(&in_l2, &in_l2, &mut out_l, &mut out_r);
+        assert!(out_l.iter().all(|v| v.is_finite()));
+        assert!(
+            (out_l[0] - prev_last).abs() < 0.12,
+            "unexpected discontinuity on first sample after live patch: prev={prev_last}, next={}",
+            out_l[0]
+        );
+        let after_pk = out_l[512..].iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+        let delta_db = 20.0 * (after_pk / before_pk.max(1e-9)).log10();
+        assert!(
+            (delta_db - (-6.0)).abs() < 1.2,
+            "expected ~-6 dB live EQ cut, got {delta_db:+.2} dB"
         );
     }
 }

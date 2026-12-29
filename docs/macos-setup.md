@@ -10,7 +10,7 @@ PC-DSP 提供 **Universal（Apple Silicon M1/M2/M3/M4 + Intel x86_64）** 原生
 
 ### 解法 A（最快速、一勞永逸，推薦）
 
-1. 打開下載的 **`PC-DSP_1.1.5_universal.dmg`**，將 **`PC-DSP.app`** 拖曳到 **`Applications`（應用程式）** 資料夾。
+1. 打開下載的 **`PC-DSP_1.1.6_universal.dmg`**，將 **`PC-DSP.app`** 拖曳到 **`Applications`（應用程式）** 資料夾。
 2. 開啟「終端機（Terminal）」，複製貼上以下指令移除下載隔離標記（`com.apple.quarantine`）：
    ```bash
    xattr -cr "/Applications/PC-DSP.app"
@@ -30,7 +30,7 @@ PC-DSP 提供 **Universal（Apple Silicon M1/M2/M3/M4 + Intel x86_64）** 原生
 
 免核心擴充（Zero-Kext）、免重開機、免裝 Homebrew，並**完整保留 Mac 鍵盤音量加減與靜音控制**！
 
-1. 在 **`PC-DSP_1.1.5_universal.dmg`** 內（或下載獨立檔 `PC-DSP-Audio-Driver-macos-universal.zip` 解壓後），找到 **`PC-DSP-Audio-Driver`** 資料夾。
+1. 在 **`PC-DSP_1.1.6_universal.dmg`** 內（或下載獨立檔 `PC-DSP-Audio-Driver-macos-universal.zip` 解壓後），找到 **`PC-DSP-Audio-Driver`** 資料夾。
 2. 執行一鍵安裝腳本（擇一方式）：
    - **終端機執行（最穩定，不會被 Gatekeeper 攔截）**：
      將 `Install-PC-DSP-Audio-Driver.command` 拖進終端機視窗，或切換到該目錄執行：

@@ -166,36 +166,41 @@ pub fn get_routing_status(state: State<'_, AppState>) -> Result<RoutingStatus, S
 }
 
 #[tauri::command]
-pub fn switch_profile(
+pub async fn switch_profile(
     profile_id: String,
     state: State<'_, AppState>,
 ) -> Result<ProfileSwitchResponse, String> {
-    let mut g = state.0.lock().map_err(|e| e.to_string())?;
-    let prev = g.active_profile();
-    let next = g
-        .workspace
-        .profiles
-        .iter()
-        .find(|p| p.id == profile_id)
-        .cloned()
-        .ok_or_else(|| format!("找不到指定 Profile：{profile_id}"))?;
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        let prev = g.active_profile();
+        let next = g
+            .workspace
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到指定 Profile：{profile_id}"))?;
 
-    let decision = g
-        .engine
-        .swap_profile(&prev, &next)
-        .map_err(|e| e.to_string())?;
-    g.workspace.active_profile_id = next.id.clone();
-    g.last_guard_decision = Some(decision.clone());
-    // Clear previous device's calibration sweep when switching profiles so speaker EQ is never applied to headphones
-    g.last_before_capture = None;
-    save_workspace(&g.workspace)?;
-    g.sync_active_profile_file();
+        let decision = g
+            .engine
+            .swap_profile(&prev, &next)
+            .map_err(|e| e.to_string())?;
+        g.workspace.active_profile_id = next.id.clone();
+        g.last_guard_decision = Some(decision.clone());
+        // Clear previous device's calibration sweep when switching profiles so speaker EQ is never applied to headphones
+        g.last_before_capture = None;
+        save_workspace(&g.workspace)?;
+        g.sync_active_profile_file();
 
-    Ok(ProfileSwitchResponse {
-        active_profile_id: next.id,
-        guard_decision: decision,
-        routing_status: g.engine.status(),
+        Ok(ProfileSwitchResponse {
+            active_profile_id: next.id,
+            guard_decision: decision,
+            routing_status: g.engine.status(),
+        })
     })
+    .await
+    .map_err(|e| format!("切換預設任務失敗：{e}"))?
 }
 
 #[tauri::command]
@@ -240,42 +245,75 @@ pub fn keep_volume_guard_as_trim(state: State<'_, AppState>) -> Result<Profile, 
     Ok(updated)
 }
 
+/// Ultra-low-latency live DSP update for interactive knob/EQ dragging (ZERO disk IO!).
 #[tauri::command]
-pub fn save_profile(profile: Profile, state: State<'_, AppState>) -> Result<Profile, String> {
+pub async fn update_profile_live(
+    profile: Profile,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    profile
+        .graph
+        .validate_and_toposort()
+        .map_err(|e| e.to_string())?;
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        if g.workspace.active_profile_id == profile.id {
+            g.engine
+                .live_update_profile(&profile)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("即時更新 DSP 參數失敗：{e}"))?
+}
+
+#[tauri::command]
+pub async fn save_profile(
+    profile: Profile,
+    state: State<'_, AppState>,
+) -> Result<Profile, String> {
     // Validate DAG before accepting edits
     profile
         .graph
         .validate_and_toposort()
         .map_err(|e| e.to_string())?;
 
-    let mut g = state.0.lock().map_err(|e| e.to_string())?;
-    let is_active = g.workspace.active_profile_id == profile.id;
-    let layout_only = g
-        .workspace
-        .profiles
-        .iter()
-        .find(|p| p.id == profile.id)
-        .map(|existing| only_node_positions_changed(existing, &profile))
-        .unwrap_or(false);
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        let is_active = g.workspace.active_profile_id == profile.id;
+        let layout_only = g
+            .workspace
+            .profiles
+            .iter()
+            .find(|p| p.id == profile.id)
+            .map(|existing| only_node_positions_changed(existing, &profile))
+            .unwrap_or(false);
 
-    // Compile & swap live DSP BEFORE persisting so invalid parameters are cleanly rejected & rolled back
-    if is_active && !layout_only {
-        g.engine
-            .swap_profile(&profile, &profile)
-            .map_err(|e| e.to_string())?;
-    }
+        // Apply live DSP BEFORE persisting (uses zero-crossfade in-place patch whenever possible,
+        // and skips redundant recompile when `update_profile_live` already applied the exact state!)
+        if is_active && !layout_only && !g.engine.matches_active_profile(&profile) {
+            g.engine
+                .live_update_profile(&profile)
+                .map_err(|e| e.to_string())?;
+        }
 
-    if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == profile.id) {
-        *slot = profile.clone();
-    } else {
-        g.workspace.profiles.push(profile.clone());
-    }
+        if let Some(slot) = g.workspace.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *slot = profile.clone();
+        } else {
+            g.workspace.profiles.push(profile.clone());
+        }
 
-    if is_active && !layout_only {
-        g.sync_active_profile_file();
-    }
-    save_workspace(&g.workspace)?;
-    Ok(profile)
+        if is_active && !layout_only {
+            g.sync_active_profile_file();
+        }
+        save_workspace(&g.workspace)?;
+        Ok(profile)
+    })
+    .await
+    .map_err(|e| format!("儲存設定檔任務失敗：{e}"))?
 }
 
 #[tauri::command]
@@ -625,12 +663,18 @@ pub fn load_mic_calibration(
 }
 
 #[tauri::command]
-pub fn set_master_gain_db(gain_db: f64, state: State<'_, AppState>) -> Result<(), String> {
+pub fn set_master_gain_db(
+    gain_db: f64,
+    persist: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let clamped = gain_db.clamp(-120.0, 6.0);
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
     g.workspace.master_gain_db = clamped;
     g.engine.set_master_gain_db(clamped);
-    let _ = save_workspace(&g.workspace);
+    if persist.unwrap_or(true) {
+        let _ = save_workspace(&g.workspace);
+    }
     Ok(())
 }
 

@@ -911,10 +911,16 @@ pub struct NamStereoProcessor {
     left: NamMonoCore,
     right: NamMonoCore,
     drive_linear: f32,
+    drive_target: f32,
     trim_linear: f64,
+    trim_target: f64,
     polarity_sign: f64,
     wet_dry: f64,
+    wet_dry_target: f64,
     oversample_2x: bool,
+    auto_loudness_match: bool,
+    base_drive_db: f64,
+    base_auto_match_gain_db: f64,
     prev_in_l: f32,
     prev_in_r: f32,
     dc_x_l: f64,
@@ -1152,7 +1158,23 @@ impl NamStereoProcessor {
             (0.0, 0.0, false)
         };
         let drive_linear = db_to_linear(input_drive_db + auto_input_pad_db) as f32;
+        let trim_linear = db_to_linear(output_trim_db + auto_match_gain_db);
         let polarity_sign = if polarity_inverted { -1.0 } else { 1.0 };
+
+        // Pre-warm causal WaveNet/LSTM state off the real-time thread and seed the DC blocker
+        // with the settled quiescent bias so switching/loading a .nam model has ZERO turn-on DC chirp!
+        let mut warmed_left = core;
+        let zero_tile = [0.0_f32; NAM_TILE_FRAMES];
+        let mut out_tile = [0.0_f32; NAM_TILE_FRAMES];
+        for _ in 0..warmed_left.warmup_tiles() {
+            warmed_left.process_tile(&zero_tile, &mut out_tile);
+        }
+        let raw_bias = out_tile[NAM_TILE_FRAMES - 1] as f64;
+        let settled_bias = if raw_bias.is_finite() {
+            raw_bias * trim_linear * polarity_sign
+        } else {
+            0.0
+        };
 
         let info = NamModelInfo {
             file_name: file_name.into(),
@@ -1165,19 +1187,26 @@ impl NamStereoProcessor {
             polarity_inverted,
         };
 
+        let wet_clamped = wet_dry.clamp(0.0, 1.0);
         Ok(Self {
-            right: core.clone(),
-            left: core,
+            right: warmed_left.clone(),
+            left: warmed_left,
             drive_linear,
-            trim_linear: db_to_linear(output_trim_db + auto_match_gain_db),
+            drive_target: drive_linear,
+            trim_linear,
+            trim_target: trim_linear,
             polarity_sign,
-            wet_dry: wet_dry.clamp(0.0, 1.0),
+            wet_dry: wet_clamped,
+            wet_dry_target: wet_clamped,
             oversample_2x: oversampling >= 2,
+            auto_loudness_match,
+            base_drive_db: input_drive_db,
+            base_auto_match_gain_db: auto_match_gain_db,
             prev_in_l: 0.0,
             prev_in_r: 0.0,
-            dc_x_l: 0.0,
+            dc_x_l: settled_bias,
             dc_y_l: 0.0,
-            dc_x_r: 0.0,
+            dc_x_r: settled_bias,
             dc_y_r: 0.0,
             tile_in_l: vec![0.0_f32; NAM_TILE_FRAMES],
             tile_in_r: vec![0.0_f32; NAM_TILE_FRAMES],
@@ -1185,6 +1214,32 @@ impl NamStereoProcessor {
             tile_out_r: vec![0.0_f32; NAM_TILE_FRAMES],
             info,
         })
+    }
+
+    /// Zero-allocation in-place live parameter hot-patch (preserves WaveNet/LSTM state & DC blocker).
+    #[inline]
+    pub fn update_live_params(
+        &mut self,
+        input_drive_db: f64,
+        output_trim_db: f64,
+        wet_dry: f64,
+        oversampling: u8,
+    ) {
+        let eff_drive_db = if self.auto_loudness_match {
+            input_drive_db + self.info.auto_input_pad_db
+        } else {
+            input_drive_db
+        };
+        let eff_trim_db = if self.auto_loudness_match {
+            // Preserve constant loudness while driving the tube stage harder/softer in real time
+            output_trim_db + self.base_auto_match_gain_db - (input_drive_db - self.base_drive_db)
+        } else {
+            output_trim_db
+        };
+        self.drive_target = db_to_linear(eff_drive_db) as f32;
+        self.trim_target = db_to_linear(eff_trim_db);
+        self.wet_dry_target = wet_dry.clamp(0.0, 1.0);
+        self.oversample_2x = oversampling >= 2;
     }
 
     pub fn from_file(
@@ -1242,19 +1297,18 @@ impl NamStereoProcessor {
         out_r: &mut [f64],
     ) {
         let total = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
-        let drive = self.drive_linear;
-        let trim = self.trim_linear * self.polarity_sign;
-        let w = self.wet_dry;
-        let d = 1.0 - w;
+        const SLEW: f64 = 0.004; // ~5 ms exponential smoothing @ 48 kHz (zero zipper noise!)
+        const SLEW_F32: f32 = 0.004;
 
         let mut off = 0;
         while off < total {
             let n = (total - off).min(NAM_TILE_FRAMES);
             for i in 0..n {
+                self.drive_linear += (self.drive_target - self.drive_linear) * SLEW_F32;
                 let il = if in_l[off + i].is_finite() { in_l[off + i] } else { 0.0 };
                 let ir = if in_r[off + i].is_finite() { in_r[off + i] } else { 0.0 };
-                self.tile_in_l[i] = (il as f32) * drive;
-                self.tile_in_r[i] = (ir as f32) * drive;
+                self.tile_in_l[i] = (il as f32) * self.drive_linear;
+                self.tile_in_r[i] = (ir as f32) * self.drive_linear;
             }
             self.left
                 .process_tile(&self.tile_in_l[..n], &mut self.tile_out_l[..n]);
@@ -1262,6 +1316,12 @@ impl NamStereoProcessor {
                 .process_tile(&self.tile_in_r[..n], &mut self.tile_out_r[..n]);
 
             for i in 0..n {
+                self.trim_linear += (self.trim_target - self.trim_linear) * SLEW;
+                self.wet_dry += (self.wet_dry_target - self.wet_dry) * SLEW;
+                let trim = self.trim_linear * self.polarity_sign;
+                let w = self.wet_dry;
+                let d = 1.0 - w;
+
                 let il = if in_l[off + i].is_finite() { in_l[off + i] } else { 0.0 };
                 let ir = if in_r[off + i].is_finite() { in_r[off + i] } else { 0.0 };
                 let raw_l = self.tile_out_l[i] as f64;
@@ -1270,23 +1330,33 @@ impl NamStereoProcessor {
                 let wr_raw = if raw_r.is_finite() { raw_r * trim } else { 0.0 };
 
                 let mut wl = wl_raw - self.dc_x_l + 0.9992 * self.dc_y_l;
-                if !wl.is_finite() || wl.abs() < 1e-25 {
+                if !wl.is_finite() {
                     wl = 0.0;
                     self.dc_x_l = 0.0;
                     self.dc_y_l = 0.0;
                 } else {
                     self.dc_x_l = wl_raw;
-                    self.dc_y_l = wl;
+                    if wl.abs() < 1e-25 {
+                        wl = 0.0;
+                        self.dc_y_l = 0.0;
+                    } else {
+                        self.dc_y_l = wl;
+                    }
                 }
 
                 let mut wr = wr_raw - self.dc_x_r + 0.9992 * self.dc_y_r;
-                if !wr.is_finite() || wr.abs() < 1e-25 {
+                if !wr.is_finite() {
                     wr = 0.0;
                     self.dc_x_r = 0.0;
                     self.dc_y_r = 0.0;
                 } else {
                     self.dc_x_r = wr_raw;
-                    self.dc_y_r = wr;
+                    if wr.abs() < 1e-25 {
+                        wr = 0.0;
+                        self.dc_y_r = 0.0;
+                    } else {
+                        self.dc_y_r = wr;
+                    }
                 }
 
                 let wet_l = if self.oversample_2x {
@@ -1528,6 +1598,34 @@ mod tests {
                 let energy: f64 = seg.iter().map(|v| v * v).sum();
                 assert!(energy > 1e-4, "bundled model {} produced silence", model.uri);
             }
+        }
+    }
+
+    #[test]
+    fn freshly_loaded_nam_has_zero_turn_on_dc_thump_on_silence() {
+        for model in list_bundled_nam_models() {
+            let mut proc = NamStereoProcessor::from_file(
+                Path::new(&model.uri),
+                0.0,
+                0.0,
+                1.0,
+                1,
+                true,
+            )
+            .expect("bundled .nam should load");
+            let silence = vec![0.0_f64; 512];
+            let mut out_l = vec![0.0_f64; 512];
+            let mut out_r = vec![0.0_f64; 512];
+            proc.process_block(&silence, &silence, &mut out_l, &mut out_r);
+            let max_thump = out_l
+                .iter()
+                .chain(out_r.iter())
+                .fold(0.0_f64, |a, &b| a.max(b.abs()));
+            assert!(
+                max_thump < 1e-4,
+                "bundled model {} emitted turn-on DC transient on silence: max={max_thump:.6}",
+                model.uri
+            );
         }
     }
 }
