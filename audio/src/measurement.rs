@@ -1,6 +1,5 @@
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -16,7 +15,91 @@ use pcdsp_core::{
     filter::ChannelMask,
     model::{NodeKind, Profile},
 };
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
+
+fn current_utc_date_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar)
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{m:02}-{d:02}")
+}
+
+fn resample_linear(src: &[f64], from_sr: u32, to_sr: u32) -> Vec<f64> {
+    if src.is_empty() || from_sr == to_sr || from_sr == 0 || to_sr == 0 {
+        return src.to_vec();
+    }
+    let ratio = from_sr as f64 / to_sr as f64;
+    let out_len = ((src.len() as f64 / ratio).round() as usize).max(1);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as usize;
+        let frac = pos - idx as f64;
+        let s0 = src.get(idx).copied().unwrap_or(0.0);
+        let s1 = src.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+/// Align bulk propagation + interface latency between `reference` and `measured` via
+/// FFT cross-correlation peak lag so Dual-FFT Welch windows overlap accurately.
+fn align_bulk_delay(reference: &[f64], measured: &[f64], max_lag_frames: usize) -> Vec<f64> {
+    let n = reference.len().min(measured.len());
+    if n < 256 {
+        return measured.to_vec();
+    }
+    let fft_len = (n * 2).next_power_of_two().min(262_144);
+    let seg_len = n.min(fft_len / 2);
+    let mut planner = realfft::RealFftPlanner::<f64>::new();
+    let r2c = planner.plan_fft_forward(fft_len);
+    let c2r = planner.plan_fft_inverse(fft_len);
+
+    let mut a = vec![0.0_f64; fft_len];
+    let mut b = vec![0.0_f64; fft_len];
+    a[..seg_len].copy_from_slice(&reference[..seg_len]);
+    b[..seg_len].copy_from_slice(&measured[..seg_len]);
+    let mut sa = r2c.make_output_vec();
+    let mut sb = r2c.make_output_vec();
+    if r2c.process(&mut a, &mut sa).is_err() || r2c.process(&mut b, &mut sb).is_err() {
+        return measured.to_vec();
+    }
+    let mut prod: Vec<_> = sb.iter().zip(sa.iter()).map(|(y, x)| y * x.conj()).collect();
+    let mut xcorr = vec![0.0_f64; fft_len];
+    if c2r.process(&mut prod, &mut xcorr).is_err() {
+        return measured.to_vec();
+    }
+    let search = max_lag_frames.min(seg_len / 2).min(fft_len / 2);
+    let mut best_lag = 0usize;
+    let mut best_val = 0.0_f64;
+    for (lag, &val) in xcorr.iter().enumerate().take(search) {
+        if val.abs() > best_val {
+            best_val = val.abs();
+            best_lag = lag;
+        }
+    }
+    if best_lag == 0 {
+        return measured.to_vec();
+    }
+    let mut aligned = vec![0.0_f64; measured.len()];
+    let copy_len = measured.len().saturating_sub(best_lag);
+    aligned[..copy_len].copy_from_slice(&measured[best_lag..best_lag + copy_len]);
+    aligned
+}
 
 use crate::{
     dsp::DualSlotDspEngine,
@@ -216,7 +299,7 @@ pub fn apply_autoeq_and_verify(
     );
 
     updated.calibration_summary = Some(pcdsp_core::model::CalibrationSummary {
-        measured_at: "2026-12-28".to_string(),
+        measured_at: current_utc_date_iso(),
         mic_name: verify_req
             .mic_device_name
             .clone()
@@ -289,8 +372,10 @@ pub fn run_dual_fft_snapshot(
         )?
     };
 
-    // Align simple bulk propagation delay using peak cross-correlation offset before Welch Dual-FFT
-    let tf = compute_dual_fft_transfer(&ref_l, &measured, sample_rate_hz, 4096)?;
+    // Align bulk propagation + interface latency via FFT cross-correlation before Welch Dual-FFT
+    let max_lag = ((0.25 * fs).round() as usize).min(measured.len() / 2);
+    let aligned_measured = align_bulk_delay(&ref_l, &measured, max_lag);
+    let tf = compute_dual_fft_transfer(&ref_l, &aligned_measured, sample_rate_hz, 4096)?;
     Ok(tf)
 }
 
@@ -370,26 +455,31 @@ fn capture_hardware_full_duplex(
         .default_output_config()
         .map_err(|e| AudioError::Measurement(format!("無法取得輸出裝置規格：{e}")))?;
 
+    let in_sr = in_cfg.sample_rate().0;
+    let out_sr = out_cfg.sample_rate().0;
     let in_ch = in_cfg.channels() as usize;
     let out_ch = out_cfg.channels() as usize;
     let mic_idx = mic_channel_index.min(in_ch.saturating_sub(1));
     let out_start = output_channel_start.min(out_ch.saturating_sub(1));
-    let total_frames = play_l.len();
+    let expected_frames = play_l.len();
 
-    let recorded = Arc::new(Mutex::new(Vec::<f64>::with_capacity(total_frames + 8192)));
-    let rec_clone = Arc::clone(&recorded);
+    // Resample playback buffers to the output hardware's native sample rate if mismatched
+    let play_l_hw = resample_linear(play_l, expected_sr, out_sr);
+    let play_r_hw = resample_linear(play_r, expected_sr, out_sr);
+    let duration_s = play_l_hw.len() as f64 / out_sr.max(8000) as f64;
+    let expected_in_frames = ((duration_s * in_sr as f64).ceil() as usize) + 8192;
+
+    // Lock-free SPSC ring buffer so the real-time cpal capture callback NEVER locks a Mutex or allocates!
+    let rb = HeapRb::<f64>::new(expected_in_frames + 16_384);
+    let (mut rec_prod, mut rec_cons) = rb.split();
     let in_stream_cfg: StreamConfig = in_cfg.clone().into();
 
     let in_stream = match in_cfg.sample_format() {
         SampleFormat::F32 => in_dev.build_input_stream(
             &in_stream_cfg,
             move |data: &[f32], _| {
-                if let Ok(mut buf) = rec_clone.lock() {
-                    if buf.len() < total_frames + 4096 {
-                        for frame in data.chunks(in_ch.max(1)) {
-                            buf.push(frame.get(mic_idx).copied().unwrap_or(0.0) as f64);
-                        }
-                    }
+                for frame in data.chunks(in_ch.max(1)) {
+                    let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0.0) as f64);
                 }
             },
             |_| {},
@@ -399,12 +489,8 @@ fn capture_hardware_full_duplex(
             &in_stream_cfg,
             move |data: &[i16], _| {
                 let inv = 1.0 / 32768.0_f64;
-                if let Ok(mut buf) = rec_clone.lock() {
-                    if buf.len() < total_frames + 4096 {
-                        for frame in data.chunks(in_ch.max(1)) {
-                            buf.push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
-                        }
-                    }
+                for frame in data.chunks(in_ch.max(1)) {
+                    let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
                 }
             },
             |_| {},
@@ -418,10 +504,9 @@ fn capture_hardware_full_duplex(
     }
     .map_err(|e| AudioError::Measurement(format!("建立量測錄音串流失敗：{e}")))?;
 
-    let play_l_owned = play_l.to_vec();
-    let play_r_owned = play_r.to_vec();
     let mut play_pos = 0usize;
     let out_stream_cfg: StreamConfig = out_cfg.clone().into();
+    let has_stereo_pair = out_start + 1 < out_ch;
 
     let out_stream = match out_cfg.sample_format() {
         SampleFormat::F32 => out_dev.build_output_stream(
@@ -429,12 +514,52 @@ fn capture_hardware_full_duplex(
             move |data: &mut [f32], _| {
                 data.fill(0.0);
                 for frame in data.chunks_mut(out_ch.max(1)) {
-                    if play_pos < play_l_owned.len() {
-                        if out_start < frame.len() {
-                            frame[out_start] = play_l_owned[play_pos] as f32;
+                    if play_pos < play_l_hw.len() {
+                        if has_stereo_pair {
+                            frame[out_start] = play_l_hw[play_pos] as f32;
+                            frame[out_start + 1] = play_r_hw[play_pos] as f32;
+                        } else if out_start < frame.len() {
+                            frame[out_start] = (0.5 * (play_l_hw[play_pos] + play_r_hw[play_pos])) as f32;
                         }
-                        if out_start + 1 < frame.len() {
-                            frame[out_start + 1] = play_r_owned[play_pos] as f32;
+                        play_pos += 1;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        SampleFormat::I16 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [i16], _| {
+                data.fill(0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l_hw.len() {
+                        let to_i16 = |v: f64| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        if has_stereo_pair {
+                            frame[out_start] = to_i16(play_l_hw[play_pos]);
+                            frame[out_start + 1] = to_i16(play_r_hw[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_i16(0.5 * (play_l_hw[play_pos] + play_r_hw[play_pos]));
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            |_| {},
+            None,
+        ),
+        SampleFormat::I32 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [i32], _| {
+                data.fill(0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l_hw.len() {
+                        let to_i32 = |v: f64| (v.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                        if has_stereo_pair {
+                            frame[out_start] = to_i32(play_l_hw[play_pos]);
+                            frame[out_start + 1] = to_i32(play_r_hw[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_i32(0.5 * (play_l_hw[play_pos] + play_r_hw[play_pos]));
                         }
                         play_pos += 1;
                     }
@@ -445,7 +570,7 @@ fn capture_hardware_full_duplex(
         ),
         _ => {
             return Err(AudioError::Measurement(
-                "量測輸出裝置格式不支援（需 f32）".to_string(),
+                "量測輸出裝置格式不支援（需 f32 / i16 / i32）".to_string(),
             ));
         }
     }
@@ -458,18 +583,20 @@ fn capture_hardware_full_duplex(
         .play()
         .map_err(|e| AudioError::Measurement(format!("啟動掃頻播放失敗：{e}")))?;
 
-    let wait_ms = ((total_frames as f64 / expected_sr.max(8000) as f64) * 1000.0).ceil() as u64 + 300;
+    let wait_ms = (duration_s * 1000.0).ceil() as u64 + 300;
     thread::sleep(Duration::from_millis(wait_ms));
 
     drop(out_stream);
     drop(in_stream);
 
-    let mut out = recorded
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if out.len() < total_frames {
-        out.resize(total_frames, 0.0);
+    let mut raw_rec = Vec::with_capacity(expected_in_frames);
+    while let Some(s) = rec_cons.try_pop() {
+        raw_rec.push(s);
+    }
+
+    let mut out = resample_linear(&raw_rec, in_sr, expected_sr);
+    if out.len() < expected_frames {
+        out.resize(expected_frames, 0.0);
     }
     Ok(out)
 }

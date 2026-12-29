@@ -1,8 +1,9 @@
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use ebur128::{EbuR128, Mode};
 use pcdsp_core::{linear_to_db, log_freq_grid};
-use realfft::RealFftPlanner;
+use realfft::{RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +88,9 @@ pub struct TelemetryMeter {
     sample_rate_hz: u32,
     ebur: Option<EbuR128>,
     rta_fft_size: usize,
+    rta_r2c: Arc<dyn RealToComplex<f64>>,
+    rta_fft_buf: Vec<f64>,
+    rta_spec_buf: Vec<Complex64>,
     rta_ring: Vec<f64>,
     rta_pos: usize,
     rta_window: Vec<f64>,
@@ -99,6 +103,9 @@ impl TelemetryMeter {
     pub fn new(sample_rate_hz: u32) -> Self {
         let ebur = EbuR128::new(2, sample_rate_hz, Mode::M | Mode::S | Mode::TRUE_PEAK).ok();
         let rta_fft_size = 2048usize;
+        let mut planner = RealFftPlanner::<f64>::new();
+        let rta_r2c = planner.plan_fft_forward(rta_fft_size);
+        let rta_spec_buf = rta_r2c.make_output_vec();
         let rta_window: Vec<f64> = (0..rta_fft_size)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (rta_fft_size - 1) as f64).cos()))
             .collect();
@@ -109,6 +116,9 @@ impl TelemetryMeter {
             sample_rate_hz,
             ebur,
             rta_fft_size,
+            rta_r2c,
+            rta_fft_buf: vec![0.0_f64; rta_fft_size],
+            rta_spec_buf,
             rta_ring: vec![0.0; rta_fft_size],
             rta_pos: 0,
             rta_window,
@@ -219,17 +229,18 @@ impl TelemetryMeter {
     fn compute_rta(&mut self) {
         let n = self.rta_fft_size;
         let bins = n / 2 + 1;
-        let mut buf = vec![0.0_f64; n];
-        for (i, dst) in buf.iter_mut().enumerate() {
+        for (i, dst) in self.rta_fft_buf.iter_mut().enumerate() {
             let idx = (self.rta_pos + i) % n;
             *dst = self.rta_ring[idx] * self.rta_window[i];
         }
-        let mut planner = RealFftPlanner::<f64>::new();
-        let r2c = planner.plan_fft_forward(n);
-        let mut spec = vec![Complex64::new(0.0, 0.0); bins];
-        if r2c.process(&mut buf, &mut spec).is_err() {
+        if self
+            .rta_r2c
+            .process(&mut self.rta_fft_buf, &mut self.rta_spec_buf)
+            .is_err()
+        {
             return;
         }
+        let spec = &self.rta_spec_buf;
 
         let norm = 2.0 / (n as f64 * 0.5);
         let fs = self.sample_rate_hz as f64;

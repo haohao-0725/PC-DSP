@@ -80,7 +80,6 @@ static _Atomic uint32_t         gInMuted            = 0;
 
 static _Atomic uint64_t         gLastOutputEndSample = 0;
 static _Atomic uint32_t         gHasActiveWriter     = 0;
-static _Atomic uint32_t         gRingCleared         = 1;
 
 /* Pre-allocated interleaved stereo Float32 loopback ring buffer */
 static Float32 gRingBuffer[kRingBufferFrames * kNumChannels];
@@ -211,7 +210,6 @@ static OSStatus PCDSP_Initialize(AudioServerPlugInDriverRef inDriver, AudioServe
     memset(gRingBuffer, 0, sizeof(gRingBuffer));
     atomic_store_explicit(&gLastOutputEndSample, 0, memory_order_release);
     atomic_store_explicit(&gHasActiveWriter, 0, memory_order_release);
-    atomic_store_explicit(&gRingCleared, 1, memory_order_release);
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;
 }
@@ -281,7 +279,6 @@ static OSStatus PCDSP_PerformDeviceConfigurationChange(
     memset(gRingBuffer, 0, sizeof(gRingBuffer));
     atomic_store_explicit(&gLastOutputEndSample, 0, memory_order_release);
     atomic_store_explicit(&gHasActiveWriter, 0, memory_order_release);
-    atomic_store_explicit(&gRingCleared, 1, memory_order_release);
     pthread_mutex_unlock(&gIOMutex);
     pthread_mutex_unlock(&gStateMutex);
 
@@ -1210,7 +1207,6 @@ static OSStatus PCDSP_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID
         memset(gRingBuffer, 0, sizeof(gRingBuffer));
         atomic_store_explicit(&gLastOutputEndSample, 0, memory_order_release);
         atomic_store_explicit(&gHasActiveWriter, 0, memory_order_release);
-        atomic_store_explicit(&gRingCleared, 1, memory_order_release);
     }
     gIOClientCount += 1;
     pthread_mutex_unlock(&gIOMutex);
@@ -1232,7 +1228,6 @@ static OSStatus PCDSP_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID 
         memset(gRingBuffer, 0, sizeof(gRingBuffer));
         atomic_store_explicit(&gLastOutputEndSample, 0, memory_order_release);
         atomic_store_explicit(&gHasActiveWriter, 0, memory_order_release);
-        atomic_store_explicit(&gRingCleared, 1, memory_order_release);
     }
     pthread_mutex_unlock(&gIOMutex);
     pthread_mutex_unlock(&gStateMutex);
@@ -1255,10 +1250,12 @@ static OSStatus PCDSP_GetZeroTimeStamp(
     pthread_mutex_lock(&gIOMutex);
     UInt64 now = mach_absolute_time();
     Float64 ticksPerPeriod = gHostTicksPerFrame * (Float64)kZeroTimeStampPeriod;
-    if (ticksPerPeriod > 0.0) {
-        while (gAnchorHostTime + (UInt64)(gPreviousTicks + ticksPerPeriod) <= now) {
-            gNumberTimeStamps += 1;
-            gPreviousTicks += ticksPerPeriod;
+    if (ticksPerPeriod > 0.0 && now >= gAnchorHostTime) {
+        UInt64 elapsed = now - gAnchorHostTime;
+        UInt64 periods = (UInt64)((Float64)elapsed / ticksPerPeriod);
+        if (periods > gNumberTimeStamps) {
+            gNumberTimeStamps = periods;
+            gPreviousTicks = (Float64)periods * ticksPerPeriod;
         }
     }
     *outSampleTime = (Float64)(gNumberTimeStamps * (UInt64)kZeroTimeStampPeriod);
@@ -1338,6 +1335,27 @@ static OSStatus PCDSP_DoIOOperation(
     if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
         Float64 outTime = inIOCycleInfo->mOutputTime.mSampleTime;
         uint64_t startSample = (outTime >= 0.0) ? (uint64_t)llround(outTime) : 0ULL;
+
+        /* Single-writer gap zeroing: if writer paused and skipped forward, zero only the
+         * skipped slots BEFORE writing new samples so ReadInput never races on gRingBuffer! */
+        uint32_t hadWriter = atomic_load_explicit(&gHasActiveWriter, memory_order_relaxed);
+        uint64_t prevEnd = atomic_load_explicit(&gLastOutputEndSample, memory_order_relaxed);
+        if (hadWriter && startSample > prevEnd) {
+            uint64_t gap = startSample - prevEnd;
+            if (gap >= (uint64_t)kRingBufferFrames) {
+                memset(gRingBuffer, 0, sizeof(gRingBuffer));
+            } else {
+                uint32_t gStart = (uint32_t)(prevEnd % kRingBufferFrames);
+                uint32_t gFirst = kRingBufferFrames - gStart;
+                if (gFirst > (uint32_t)gap) gFirst = (uint32_t)gap;
+                uint32_t gSecond = (uint32_t)gap - gFirst;
+                memset(&gRingBuffer[gStart * kNumChannels], 0, (size_t)gFirst * kNumChannels * sizeof(Float32));
+                if (gSecond > 0) {
+                    memset(&gRingBuffer[0], 0, (size_t)gSecond * kNumChannels * sizeof(Float32));
+                }
+            }
+        }
+
         uint32_t ringStart = (uint32_t)(startSample % kRingBufferFrames);
         uint32_t firstPart = kRingBufferFrames - ringStart;
         if (firstPart > frames) firstPart = frames;
@@ -1368,7 +1386,6 @@ static OSStatus PCDSP_DoIOOperation(
 
         atomic_store_explicit(&gLastOutputEndSample, startSample + (uint64_t)frames, memory_order_release);
         atomic_store_explicit(&gHasActiveWriter, 1, memory_order_release);
-        atomic_store_explicit(&gRingCleared, 0, memory_order_release);
     } else if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
         Float64 inTime = inIOCycleInfo->mInputTime.mSampleTime;
         uint64_t startSample = (inTime >= 0.0) ? (uint64_t)llround(inTime) : 0ULL;
@@ -1377,15 +1394,11 @@ static OSStatus PCDSP_DoIOOperation(
         uint32_t muted = atomic_load_explicit(&gInMuted, memory_order_relaxed) |
                          atomic_load_explicit(&gOutMuted, memory_order_relaxed);
 
-        /* When no writer is active or playback has stopped past the read window, emit clean silence */
+        /* When no writer is active or playback has stopped past the read window, emit clean silence.
+         * NEVER memset gRingBuffer from ReadInput (prevents concurrent Data Race with WriteMix!). */
         if (muted || !hasWriter || startSample >= lastWriteEnd ||
             (lastWriteEnd - startSample) > (uint64_t)kRingBufferFrames) {
             memset(buf, 0, (size_t)inIOBufferFrameSize * kNumChannels * sizeof(Float32));
-            if (!hasWriter || startSample >= lastWriteEnd) {
-                if (atomic_exchange_explicit(&gRingCleared, 1, memory_order_acq_rel) == 0) {
-                    memset(gRingBuffer, 0, sizeof(gRingBuffer));
-                }
-            }
             return kAudioHardwareNoError;
         }
 

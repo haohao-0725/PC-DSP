@@ -1,16 +1,19 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
+use pcdsp_core::db_to_linear;
 use pcdsp_core::model::{Profile, SwitchVolumeGuardConfig};
-use pcdsp_core::safety::SwitchGuardDecision;
+use pcdsp_core::safety::{evaluate_profile_switch, ProfileLevelInfo, SwitchGuardDecision};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
+
+const MAX_TELEMETRY_NODES: usize = 32;
 
 use crate::{
     asrc::AdaptiveAsrcStereo,
@@ -165,17 +168,27 @@ struct TelemetryFrame {
     buffer_underruns: u64,
 }
 
+/// Strictly zero-allocation RT engine commands carrying ONLY pre-computed `Copy` floats and
+/// pre-compiled `CompiledDspGraph`s (all `ProfileLevelInfo` / FIR FFT / String work stays off-thread!).
 enum EngineCommand {
     SwapProfile {
-        profile: Box<Profile>,
         compiled: Box<CompiledDspGraph>,
-        guard_cfg: SwitchVolumeGuardConfig,
-        reply: mpsc::SyncSender<SwitchGuardDecision>,
+        output_trim_linear: f64,
+        guard_atten_db: f64,
+        release_ramp_ms: f64,
+    },
+    SwapProfileAndReleaseGuard {
+        compiled: Box<CompiledDspGraph>,
+        output_trim_linear: f64,
     },
     ReleaseVolumeGuard,
     SetMasterGainDb(f64),
     SetMuted(bool),
-    SetGlobalBypass(bool),
+    SetGlobalBypass {
+        bypass: bool,
+        bypass_guard_atten_db: f64,
+        release_ramp_ms: f64,
+    },
     SetGenerator(GeneratorConfig),
 }
 
@@ -193,6 +206,8 @@ pub struct LiveRoutingEngine {
     telemetry_latest: Arc<Mutex<TelemetrySnapshot>>,
     status: Arc<Mutex<RoutingStatus>>,
     current_config: RoutingConfig,
+    /// Control-thread tracked reference loudness of the active profile (avoids FFT/alloc on RT thread!).
+    active_level_info: Option<ProfileLevelInfo>,
     /// Fallback offline/virtual-clock state when no live hardware stream is started yet.
     cached_master_db: f64,
     cached_muted: bool,
@@ -204,6 +219,7 @@ pub struct LiveRoutingEngine {
     callback_overruns: Arc<AtomicU64>,
     buffer_underruns: Arc<AtomicU64>,
     nam_runtime_status: Arc<Mutex<String>>,
+    node_meta: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl LiveRoutingEngine {
@@ -214,6 +230,7 @@ impl LiveRoutingEngine {
             telemetry_latest: Arc::new(Mutex::new(TelemetrySnapshot::default())),
             status: Arc::new(Mutex::new(RoutingStatus::default())),
             current_config: RoutingConfig::default(),
+            active_level_info: None,
             cached_master_db: 0.0,
             cached_muted: false,
             cached_bypass: false,
@@ -224,6 +241,7 @@ impl LiveRoutingEngine {
             callback_overruns: Arc::new(AtomicU64::new(0)),
             buffer_underruns: Arc::new(AtomicU64::new(0)),
             nam_runtime_status: Arc::new(Mutex::new("引擎待命中".to_string())),
+            node_meta: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -305,20 +323,35 @@ impl LiveRoutingEngine {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(RoutingStatus, u32, f64), AudioError>>(1);
 
-        let tel_rb = HeapRb::<TelemetryFrame>::new(16384);
+        let tel_rb = HeapRb::<TelemetryFrame>::new(32768);
         let (mut tel_prod, mut tel_cons) = tel_rb.split();
-        let (gc_tx, gc_rx) = mpsc::channel::<Box<dyn Send>>();
+
+        // Bounded lock-free GC ring buffer so the RT audio thread NEVER allocates or calls Drop!
+        let gc_rb = HeapRb::<Box<CompiledDspGraph>>::new(64);
+        let (mut gc_prod, mut gc_cons) = gc_rb.split();
 
         let gc_stop = Arc::clone(&stop_flag);
         let gc_thread = thread::spawn(move || {
             while !gc_stop.load(Ordering::Relaxed) {
-                match gc_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(garbage) => drop(garbage),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let mut drained = false;
+                while let Some(garbage) = gc_cons.try_pop() {
+                    drop(garbage);
+                    drained = true;
+                }
+                if !drained {
+                    thread::sleep(Duration::from_millis(25));
                 }
             }
+            while let Some(garbage) = gc_cons.try_pop() {
+                drop(garbage);
+            }
         });
+
+        let node_peaks_atomic: Arc<Vec<AtomicU32>> = Arc::new(
+            (0..MAX_TELEMETRY_NODES)
+                .map(|_| AtomicU32::new((-120.0_f32).to_bits()))
+                .collect(),
+        );
 
         let host_stop = Arc::clone(&stop_flag);
         let host_cfg = config.clone();
@@ -333,6 +366,8 @@ impl LiveRoutingEngine {
         let host_overruns = Arc::clone(&self.callback_overruns);
         let host_underruns = Arc::clone(&self.buffer_underruns);
         let host_nam_status = Arc::clone(&self.nam_runtime_status);
+        let host_node_meta = Arc::clone(&self.node_meta);
+        let host_node_peaks = Arc::clone(&node_peaks_atomic);
 
         let host_thread = thread::spawn(move || {
             let init_res = (|| -> Result<(Option<Stream>, Stream, RoutingStatus, u32, f64), AudioError> {
@@ -404,7 +439,8 @@ impl LiveRoutingEngine {
                     .min(out_channels.saturating_sub(1));
 
                 // Store atomic stereo pairs `(l, r)` so L/R channels can NEVER slip out of sync under overflow!
-                let in_rb = HeapRb::<(f32, f32)>::new(32768);
+                // Capacity 65536 frames safely covers up to 192 kHz -> 48 kHz (4:1 ASRC ratio).
+                let in_rb = HeapRb::<(f32, f32)>::new(65536);
                 let (mut in_prod, mut in_cons) = in_rb.split();
 
                 let (in_stream, in_name, in_sr, has_input) =
@@ -498,23 +534,22 @@ impl LiveRoutingEngine {
                 let max_block = 4096usize;
                 let mut engine = DualSlotDspEngine::new(&host_profile, out_sr as f64, max_block)?;
                 if let Ok(mut ns) = host_nam_status.lock() {
-                    *ns = CompiledDspGraph::compile(
-                        &host_profile.graph,
-                        out_sr as f64,
-                        host_profile.guardrails.auto_headroom_margin_db,
-                        64,
-                    )
-                    .map(|g| g.nam_runtime_summary())
-                    .unwrap_or_else(|_| "引擎初始化中".to_string());
+                    *ns = engine.nam_runtime_summary();
+                }
+                if let Ok(mut nm) = host_node_meta.lock() {
+                    *nm = engine.node_meta();
                 }
                 engine.set_master_gain_db(host_master_db);
                 engine.set_muted(host_muted);
-                engine.set_global_bypass(host_bypass);
+                let _ = engine.set_global_bypass_guarded(host_bypass, &host_cfg.switch_guard);
 
                 let mut generator = SignalGenerator::new(out_sr as f64);
                 generator.set_config(host_gen);
 
-                let target_asrc_fill = (host_cfg.buffer_frames as usize * 3).clamp(1024, 3072);
+                let sr_ratio = (in_sr as f64 / out_sr.max(1) as f64).max(1.0);
+                let target_asrc_fill = ((host_cfg.buffer_frames as f64 * 3.0 * sr_ratio).round()
+                    as usize)
+                    .clamp(1024, 16384);
                 let mut asrc = AdaptiveAsrcStereo::new(in_sr as f64, out_sr as f64, target_asrc_fill);
                 if has_input {
                     let pre = vec![0.0_f64; target_asrc_fill];
@@ -531,8 +566,9 @@ impl LiveRoutingEngine {
                 let mut cb_gen_r = vec![0.0_f64; max_block];
                 let mut cb_out_l = vec![0.0_f64; max_block];
                 let mut cb_out_r = vec![0.0_f64; max_block];
-                let mut cb_raw_in_l = vec![0.0_f64; max_block * 2];
-                let mut cb_raw_in_r = vec![0.0_f64; max_block * 2];
+                let raw_in_cap = ((max_block as f64 * sr_ratio).ceil() as usize * 2).max(8192);
+                let mut cb_raw_in_l = vec![0.0_f64; raw_in_cap];
+                let mut cb_raw_in_r = vec![0.0_f64; raw_in_cap];
                 let use_asrc = host_cfg.asrc_enabled && has_input;
 
                 let disc_flag = Arc::clone(&host_disc);
@@ -569,144 +605,273 @@ impl LiveRoutingEngine {
                 let mut out_boosted = false;
                 let mut prev_asrc_xruns = 0u64;
                 let mut cpu_ema = 0.0_f64;
+
+                type ChunkWriter<'a> = &'a mut dyn FnMut(usize, &[f64], &[f64]);
+                // Shared zero-allocation real-time audio chunk renderer supporting arbitrary callback
+                // lengths (chunked by max_block) and all common hardware output sample formats.
+                let mut render_audio_block = move |total_frames: usize, write_chunk: ChunkWriter<'_>| {
+                    if !out_boosted {
+                        boost_audio_thread_priority();
+                        out_boosted = true;
+                    }
+                    let cb_start = Instant::now();
+
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            EngineCommand::SwapProfile {
+                                compiled,
+                                output_trim_linear,
+                                guard_atten_db,
+                                release_ramp_ms,
+                            } => {
+                                let displaced = engine.switch_compiled_rt(
+                                    compiled,
+                                    output_trim_linear,
+                                    guard_atten_db,
+                                    release_ramp_ms,
+                                );
+                                if let Some(old_graph) = displaced {
+                                    let _ = gc_prod.try_push(old_graph);
+                                }
+                            }
+                            EngineCommand::SwapProfileAndReleaseGuard {
+                                compiled,
+                                output_trim_linear,
+                            } => {
+                                let displaced = engine.switch_compiled_and_release_guard_rt(
+                                    compiled,
+                                    output_trim_linear,
+                                );
+                                if let Some(old_graph) = displaced {
+                                    let _ = gc_prod.try_push(old_graph);
+                                }
+                            }
+                            EngineCommand::ReleaseVolumeGuard => engine.release_volume_guard(),
+                            EngineCommand::SetMasterGainDb(db) => engine.set_master_gain_db(db),
+                            EngineCommand::SetMuted(m) => engine.set_muted(m),
+                            EngineCommand::SetGlobalBypass {
+                                bypass,
+                                bypass_guard_atten_db,
+                                release_ramp_ms,
+                            } => {
+                                engine.set_global_bypass_rt(
+                                    bypass,
+                                    bypass_guard_atten_db,
+                                    release_ramp_ms,
+                                );
+                            }
+                            EngineCommand::SetGenerator(g) => generator.set_config(g),
+                        }
+                    }
+
+                    if disc_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+
+                    let mut offset = 0usize;
+                    while offset < total_frames {
+                        let frames = (total_frames - offset).min(max_block);
+                        if has_input {
+                            // CRITICAL: Only drain up to `frames` when ASRC is disabled so excess
+                            // buffered input frames are preserved for the next callback!
+                            let pop_limit = if use_asrc { cb_raw_in_l.len() } else { frames };
+                            let avail_pairs = in_cons.occupied_len().min(pop_limit);
+                            for i in 0..avail_pairs {
+                                let (l, r) = in_cons.try_pop().unwrap_or((0.0, 0.0));
+                                cb_raw_in_l[i] = l as f64;
+                                cb_raw_in_r[i] = r as f64;
+                            }
+                            if use_asrc {
+                                asrc.push_input(
+                                    &cb_raw_in_l[..avail_pairs],
+                                    &cb_raw_in_r[..avail_pairs],
+                                );
+                                asrc.pull_output(&mut cb_in_l[..frames], &mut cb_in_r[..frames]);
+                                let cur_asrc = asrc.xruns();
+                                if cur_asrc > prev_asrc_xruns {
+                                    let delta = cur_asrc - prev_asrc_xruns;
+                                    prev_asrc_xruns = cur_asrc;
+                                    underrun_counter.fetch_add(delta, Ordering::Relaxed);
+                                    xrun_counter.fetch_add(delta, Ordering::Relaxed);
+                                }
+                            } else {
+                                let take = avail_pairs.min(frames);
+                                if take < frames {
+                                    underrun_counter.fetch_add(1, Ordering::Relaxed);
+                                    xrun_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                                cb_in_l[..take].copy_from_slice(&cb_raw_in_l[..take]);
+                                cb_in_r[..take].copy_from_slice(&cb_raw_in_r[..take]);
+                                cb_in_l[take..frames].fill(0.0);
+                                cb_in_r[take..frames].fill(0.0);
+                            }
+                        } else {
+                            cb_in_l[..frames].fill(0.0);
+                            cb_in_r[..frames].fill(0.0);
+                        }
+
+                        generator.generate_block(&mut cb_gen_l[..frames], &mut cb_gen_r[..frames]);
+                        for i in 0..frames {
+                            cb_in_l[i] += cb_gen_l[i];
+                            cb_in_r[i] += cb_gen_r[i];
+                        }
+
+                        let metrics = engine.process_block(
+                            &cb_in_l[..frames],
+                            &cb_in_r[..frames],
+                            &mut cb_out_l[..frames],
+                            &mut cb_out_r[..frames],
+                        );
+                        if let Some(finished) = engine.take_finished_fading_out() {
+                            let _ = gc_prod.try_push(finished);
+                        }
+                        engine.write_node_peaks_atomic(&host_node_peaks);
+
+                        write_chunk(offset, &cb_out_l[..frames], &cb_out_r[..frames]);
+
+                        let xruns = xrun_counter.load(Ordering::Relaxed);
+                        let overruns = overrun_counter.load(Ordering::Relaxed);
+                        let underruns = underrun_counter.load(Ordering::Relaxed);
+                        let drift = asrc.drift_ppm() as f32;
+                        let ah = engine.auto_headroom_db() as f32;
+                        let gd = engine.active_guard_db() as f32;
+                        let cpu_f32 = cpu_ema.clamp(0.0, 999.0) as f32;
+                        for i in 0..frames {
+                            let _ = tel_prod.try_push(TelemetryFrame {
+                                in_l: cb_in_l[i] as f32,
+                                in_r: cb_in_r[i] as f32,
+                                out_l: cb_out_l[i] as f32,
+                                out_r: cb_out_r[i] as f32,
+                                comp_gr_db: metrics.comp_gr_db as f32,
+                                limiter_gr_db: metrics.limiter_gr_db as f32,
+                                auto_headroom_db: ah,
+                                guard_atten_db: gd,
+                                asrc_drift_ppm: drift,
+                                dsp_cpu_load_pct: cpu_f32,
+                                xruns,
+                                callback_overruns: overruns,
+                                buffer_underruns: underruns,
+                            });
+                        }
+
+                        offset += frames;
+                    }
+
+                    // Measure exact real-time callback CPU load against full callback budget
+                    let elapsed_us = cb_start.elapsed().as_secs_f64() * 1_000_000.0;
+                    let budget_us =
+                        ((total_frames.max(1) as f64) / (out_sr.max(1) as f64)) * 1_000_000.0;
+                    let load_pct = (elapsed_us / budget_us) * 100.0;
+                    cpu_ema = if load_pct > cpu_ema {
+                        cpu_ema * 0.4 + load_pct * 0.6
+                    } else {
+                        cpu_ema * 0.92 + load_pct * 0.08
+                    };
+                    if elapsed_us > budget_us * 0.95 {
+                        overrun_counter.fetch_add(1, Ordering::Relaxed);
+                        xrun_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
+
+                let has_stereo_pair = out_ch_start + 1 < out_channels;
+                let out_ch_safe = out_channels.max(1);
                 let out_stream = match out_default_cfg.sample_format() {
                     SampleFormat::F32 => out_device.build_output_stream(
                         &out_stream_cfg,
                         move |data: &mut [f32], _| {
-                            if !out_boosted {
-                                boost_audio_thread_priority();
-                                out_boosted = true;
-                            }
-                            let cb_start = Instant::now();
-
-                            while let Ok(cmd) = cmd_rx.try_recv() {
-                                match cmd {
-                                    EngineCommand::SwapProfile {
-                                        profile,
-                                        compiled,
-                                        guard_cfg,
-                                        reply,
-                                    } => {
-                                        let decision = engine.switch_profile(&profile, *compiled, &guard_cfg);
-                                        let _ = reply.try_send(decision);
-                                        let _ = gc_tx.send(profile);
-                                    }
-                                    EngineCommand::ReleaseVolumeGuard => engine.release_volume_guard(),
-                                    EngineCommand::SetMasterGainDb(db) => engine.set_master_gain_db(db),
-                                    EngineCommand::SetMuted(m) => engine.set_muted(m),
-                                    EngineCommand::SetGlobalBypass(b) => engine.set_global_bypass(b),
-                                    EngineCommand::SetGenerator(g) => generator.set_config(g),
-                                }
-                            }
-
-                            if disc_flag.load(Ordering::Relaxed) {
-                                data.fill(0.0);
-                                return;
-                            }
-
-                            let frames = (data.len() / out_channels.max(1)).min(max_block);
-                            if has_input {
-                                let avail_pairs = in_cons.occupied_len().min(cb_raw_in_l.len());
-                                for i in 0..avail_pairs {
-                                    let (l, r) = in_cons.try_pop().unwrap_or((0.0, 0.0));
-                                    cb_raw_in_l[i] = l as f64;
-                                    cb_raw_in_r[i] = r as f64;
-                                }
-                                if use_asrc {
-                                    asrc.push_input(&cb_raw_in_l[..avail_pairs], &cb_raw_in_r[..avail_pairs]);
-                                    asrc.pull_output(&mut cb_in_l[..frames], &mut cb_in_r[..frames]);
-                                    let cur_asrc = asrc.xruns();
-                                    if cur_asrc > prev_asrc_xruns {
-                                        let delta = cur_asrc - prev_asrc_xruns;
-                                        prev_asrc_xruns = cur_asrc;
-                                        underrun_counter.fetch_add(delta, Ordering::Relaxed);
-                                        xrun_counter.fetch_add(delta, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    let take = avail_pairs.min(frames);
-                                    if take < frames {
-                                        underrun_counter.fetch_add(1, Ordering::Relaxed);
-                                        xrun_counter.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    cb_in_l[..take].copy_from_slice(&cb_raw_in_l[..take]);
-                                    cb_in_r[..take].copy_from_slice(&cb_raw_in_r[..take]);
-                                    cb_in_l[take..frames].fill(0.0);
-                                    cb_in_r[take..frames].fill(0.0);
-                                }
-                            } else {
-                                cb_in_l[..frames].fill(0.0);
-                                cb_in_r[..frames].fill(0.0);
-                            }
-
-                            generator.generate_block(&mut cb_gen_l[..frames], &mut cb_gen_r[..frames]);
-                            for i in 0..frames {
-                                cb_in_l[i] += cb_gen_l[i];
-                                cb_in_r[i] += cb_gen_r[i];
-                            }
-
-                            let metrics = engine.process_block(
-                                &cb_in_l[..frames],
-                                &cb_in_r[..frames],
-                                &mut cb_out_l[..frames],
-                                &mut cb_out_r[..frames],
-                            );
-
                             data.fill(0.0);
-                            for i in 0..frames {
-                                let base = i * out_channels;
-                                if base + out_ch_start < data.len() {
-                                    data[base + out_ch_start] = cb_out_l[i] as f32;
+                            let total_frames = data.len() / out_ch_safe;
+                            render_audio_block(total_frames, &mut |off, out_l, out_r| {
+                                for i in 0..out_l.len() {
+                                    let base = (off + i) * out_ch_safe;
+                                    if has_stereo_pair {
+                                        data[base + out_ch_start] = out_l[i] as f32;
+                                        data[base + out_ch_start + 1] = out_r[i] as f32;
+                                    } else if out_ch_start < out_ch_safe {
+                                        data[base + out_ch_start] =
+                                            (0.5 * (out_l[i] + out_r[i])) as f32;
+                                    }
                                 }
-                                if base + out_ch_start + 1 < data.len() {
-                                    data[base + out_ch_start + 1] = cb_out_r[i] as f32;
+                            });
+                        },
+                        out_err_fn,
+                        None,
+                    ),
+                    SampleFormat::I16 => out_device.build_output_stream(
+                        &out_stream_cfg,
+                        move |data: &mut [i16], _| {
+                            data.fill(0);
+                            let total_frames = data.len() / out_ch_safe;
+                            render_audio_block(total_frames, &mut |off, out_l, out_r| {
+                                let to_i16 = |v: f64| -> i16 {
+                                    (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
+                                };
+                                for i in 0..out_l.len() {
+                                    let base = (off + i) * out_ch_safe;
+                                    if has_stereo_pair {
+                                        data[base + out_ch_start] = to_i16(out_l[i]);
+                                        data[base + out_ch_start + 1] = to_i16(out_r[i]);
+                                    } else if out_ch_start < out_ch_safe {
+                                        data[base + out_ch_start] =
+                                            to_i16(0.5 * (out_l[i] + out_r[i]));
+                                    }
                                 }
-                            }
-
-                            // Measure exact real-time callback CPU load against audio block budget
-                            let elapsed_us = cb_start.elapsed().as_secs_f64() * 1_000_000.0;
-                            let budget_us = ((frames.max(1) as f64) / (out_sr.max(1) as f64)) * 1_000_000.0;
-                            let load_pct = (elapsed_us / budget_us) * 100.0;
-                            cpu_ema = if load_pct > cpu_ema {
-                                cpu_ema * 0.4 + load_pct * 0.6
-                            } else {
-                                cpu_ema * 0.92 + load_pct * 0.08
-                            };
-                            if elapsed_us > budget_us * 0.95 {
-                                overrun_counter.fetch_add(1, Ordering::Relaxed);
-                                xrun_counter.fetch_add(1, Ordering::Relaxed);
-                            }
-
-                            let xruns = xrun_counter.load(Ordering::Relaxed);
-                            let overruns = overrun_counter.load(Ordering::Relaxed);
-                            let underruns = underrun_counter.load(Ordering::Relaxed);
-                            let drift = asrc.drift_ppm() as f32;
-                            let ah = engine.auto_headroom_db() as f32;
-                            let gd = engine.active_guard_db() as f32;
-                            let cpu_f32 = cpu_ema.clamp(0.0, 999.0) as f32;
-                            for i in 0..frames {
-                                let _ = tel_prod.try_push(TelemetryFrame {
-                                    in_l: cb_in_l[i] as f32,
-                                    in_r: cb_in_r[i] as f32,
-                                    out_l: cb_out_l[i] as f32,
-                                    out_r: cb_out_r[i] as f32,
-                                    comp_gr_db: metrics.comp_gr_db as f32,
-                                    limiter_gr_db: metrics.limiter_gr_db as f32,
-                                    auto_headroom_db: ah,
-                                    guard_atten_db: gd,
-                                    asrc_drift_ppm: drift,
-                                    dsp_cpu_load_pct: cpu_f32,
-                                    xruns,
-                                    callback_overruns: overruns,
-                                    buffer_underruns: underruns,
-                                });
-                            }
+                            });
+                        },
+                        out_err_fn,
+                        None,
+                    ),
+                    SampleFormat::I32 => out_device.build_output_stream(
+                        &out_stream_cfg,
+                        move |data: &mut [i32], _| {
+                            data.fill(0);
+                            let total_frames = data.len() / out_ch_safe;
+                            render_audio_block(total_frames, &mut |off, out_l, out_r| {
+                                let to_i32 = |v: f64| -> i32 {
+                                    (v.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32
+                                };
+                                for i in 0..out_l.len() {
+                                    let base = (off + i) * out_ch_safe;
+                                    if has_stereo_pair {
+                                        data[base + out_ch_start] = to_i32(out_l[i]);
+                                        data[base + out_ch_start + 1] = to_i32(out_r[i]);
+                                    } else if out_ch_start < out_ch_safe {
+                                        data[base + out_ch_start] =
+                                            to_i32(0.5 * (out_l[i] + out_r[i]));
+                                    }
+                                }
+                            });
+                        },
+                        out_err_fn,
+                        None,
+                    ),
+                    SampleFormat::U16 => out_device.build_output_stream(
+                        &out_stream_cfg,
+                        move |data: &mut [u16], _| {
+                            data.fill(32768);
+                            let total_frames = data.len() / out_ch_safe;
+                            render_audio_block(total_frames, &mut |off, out_l, out_r| {
+                                let to_u16 = |v: f64| -> u16 {
+                                    ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16
+                                };
+                                for i in 0..out_l.len() {
+                                    let base = (off + i) * out_ch_safe;
+                                    if has_stereo_pair {
+                                        data[base + out_ch_start] = to_u16(out_l[i]);
+                                        data[base + out_ch_start + 1] = to_u16(out_r[i]);
+                                    } else if out_ch_start < out_ch_safe {
+                                        data[base + out_ch_start] =
+                                            to_u16(0.5 * (out_l[i] + out_r[i]));
+                                    }
+                                }
+                            });
                         },
                         out_err_fn,
                         None,
                     ),
                     _ => {
                         return Err(AudioError::Stream(
-                            "輸出裝置取樣格式不支援（需要 f32）".to_string(),
+                            "輸出裝置取樣格式不支援（需要 f32 / i16 / i32 / u16）".to_string(),
                         ));
                     }
                 }
@@ -774,12 +939,16 @@ impl LiveRoutingEngine {
         let tel_stop = Arc::clone(&stop_flag);
         let tel_latest = Arc::clone(&self.telemetry_latest);
         let tel_nam_status = Arc::clone(&self.nam_runtime_status);
+        let tel_node_meta = Arc::clone(&self.node_meta);
+        let tel_node_peaks = Arc::clone(&node_peaks_atomic);
         let tel_thread = thread::spawn(move || {
             let mut meter = TelemetryMeter::new(out_sr);
-            let mut in_l = Vec::with_capacity(2048);
-            let mut in_r = Vec::with_capacity(2048);
-            let mut out_l = Vec::with_capacity(2048);
-            let mut out_r = Vec::with_capacity(2048);
+            // Scale drain ceiling with output sample rate so 96 kHz / 192 kHz never back up or drop frames!
+            let drain_limit = (out_sr as usize / 12).clamp(2048, 16384);
+            let mut in_l = Vec::with_capacity(drain_limit);
+            let mut in_r = Vec::with_capacity(drain_limit);
+            let mut out_l = Vec::with_capacity(drain_limit);
+            let mut out_r = Vec::with_capacity(drain_limit);
 
             while !tel_stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(33));
@@ -812,7 +981,7 @@ impl LiveRoutingEngine {
                     xruns = f.xruns;
                     overruns = f.callback_overruns;
                     underruns = f.buffer_underruns;
-                    if out_l.len() >= 2048 {
+                    if out_l.len() >= drain_limit {
                         break;
                     }
                 }
@@ -821,6 +990,22 @@ impl LiveRoutingEngine {
                     let nam_str = tel_nam_status
                         .lock()
                         .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let node_peaks: Vec<NodeTelemetry> = tel_node_meta
+                        .lock()
+                        .map(|meta| {
+                            meta.iter()
+                                .take(MAX_TELEMETRY_NODES)
+                                .enumerate()
+                                .map(|(idx, (id, enabled))| NodeTelemetry {
+                                    id: id.clone(),
+                                    peak_db: f32::from_bits(
+                                        tel_node_peaks[idx].load(Ordering::Relaxed),
+                                    ) as f64,
+                                    enabled: *enabled,
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let snap = meter.update(
                         &in_l,
@@ -838,7 +1023,7 @@ impl LiveRoutingEngine {
                         underruns,
                         nam_str,
                         drift_ppm,
-                        Vec::<NodeTelemetry>::new(),
+                        node_peaks,
                     );
                     if let Ok(mut g) = tel_latest.lock() {
                         *g = snap;
@@ -850,6 +1035,7 @@ impl LiveRoutingEngine {
         if let Ok(mut g) = self.status.lock() {
             *g = new_status.clone();
         }
+        self.active_level_info = Some(ProfileLevelInfo::from_profile(profile, out_sr as f64));
 
         self.cmd_tx = Some(cmd_tx);
         self.active_streams = Some(ActiveStreams {
@@ -876,7 +1062,15 @@ impl LiveRoutingEngine {
             4096,
         )?;
         let nam_summary = compiled.nam_runtime_summary();
+        let node_meta_new: Vec<(String, bool)> = compiled
+            .node_peaks()
+            .into_iter()
+            .map(|(id, _, en)| (id, en))
+            .collect();
         let is_running = self.status().running;
+        if let Ok(mut nm) = self.node_meta.lock() {
+            *nm = node_meta_new;
+        }
         if let Ok(mut ns) = self.nam_runtime_status.lock() {
             *ns = if is_running {
                 nam_summary.clone()
@@ -892,30 +1086,62 @@ impl LiveRoutingEngine {
             };
         }
 
-        if let Some(tx) = &self.cmd_tx {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let _ = tx.send(EngineCommand::SwapProfile {
-                profile: Box::new(new_profile.clone()),
-                compiled: Box::new(compiled),
-                guard_cfg: self.current_config.switch_guard.clone(),
-                reply: reply_tx,
-            });
-            if let Ok(decision) = reply_rx.recv_timeout(Duration::from_millis(250)) {
-                self.last_guard_decision = Some(decision.clone());
-                return Ok(decision);
-            }
-        }
-
-        // Offline / stopped fallback calculation
-        let from_info = pcdsp_core::safety::ProfileLevelInfo::from_profile(prev_profile, sr);
-        let to_info = pcdsp_core::safety::ProfileLevelInfo::from_profile(new_profile, sr);
-        let decision = pcdsp_core::safety::evaluate_profile_switch(
-            &from_info,
-            &to_info,
-            &self.current_config.switch_guard,
-        );
+        // Compute ProfileLevelInfo & Switch Volume Guard strictly on the control thread (ZERO FFT/alloc on RT!)
+        let from_info = self
+            .active_level_info
+            .clone()
+            .unwrap_or_else(|| ProfileLevelInfo::from_profile(prev_profile, sr));
+        let to_info = ProfileLevelInfo::from_profile(new_profile, sr);
+        let decision =
+            evaluate_profile_switch(&from_info, &to_info, &self.current_config.switch_guard);
+        let guard_atten_db = if decision.triggered {
+            decision.temporary_attenuation_db
+        } else {
+            0.0
+        };
+        self.active_level_info = Some(to_info);
         self.last_guard_decision = Some(decision.clone());
+
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(EngineCommand::SwapProfile {
+                compiled: Box::new(compiled),
+                output_trim_linear: db_to_linear(new_profile.output_trim_db),
+                guard_atten_db,
+                release_ramp_ms: self.current_config.switch_guard.release_ramp_ms,
+            });
+        }
         Ok(decision)
+    }
+
+    /// Atomically apply a profile with newly baked output trim AND release Switch Volume Guard
+    /// on the exact same audio callback block (eliminates any momentary jump during NAM/FIR compile).
+    pub fn swap_profile_and_release_guard(&mut self, new_profile: &Profile) -> Result<(), AudioError> {
+        let sr = self.status().sample_rate_hz.max(44_100) as f64;
+        let compiled = CompiledDspGraph::compile(
+            &new_profile.graph,
+            sr,
+            new_profile.guardrails.auto_headroom_margin_db,
+            4096,
+        )?;
+        if let Ok(mut nm) = self.node_meta.lock() {
+            *nm = compiled
+                .node_peaks()
+                .into_iter()
+                .map(|(id, _, en)| (id, en))
+                .collect();
+        }
+        self.active_level_info = Some(ProfileLevelInfo::from_profile(new_profile, sr));
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(EngineCommand::SwapProfileAndReleaseGuard {
+                compiled: Box::new(compiled),
+                output_trim_linear: db_to_linear(new_profile.output_trim_db),
+            });
+        }
+        if let Some(dec) = &mut self.last_guard_decision {
+            dec.triggered = false;
+            dec.temporary_attenuation_db = 0.0;
+        }
+        Ok(())
     }
 
     pub fn release_volume_guard(&mut self) {
@@ -942,11 +1168,55 @@ impl LiveRoutingEngine {
         }
     }
 
-    pub fn set_global_bypass(&mut self, bypass: bool) {
+    pub fn set_global_bypass(&mut self, bypass: bool) -> SwitchGuardDecision {
         self.cached_bypass = bypass;
+        let dec = if bypass {
+            if let Some(from_info) = &self.active_level_info {
+                let bypass_info = ProfileLevelInfo {
+                    profile_id: "__global_bypass__".to_string(),
+                    profile_name: "全域 Bypass（直通）".to_string(),
+                    output_group: from_info.output_group,
+                    effective_midband_gain_db: 0.0,
+                };
+                evaluate_profile_switch(from_info, &bypass_info, &self.current_config.switch_guard)
+            } else {
+                SwitchGuardDecision {
+                    triggered: false,
+                    temporary_attenuation_db: 0.0,
+                    unguarded_delta_db: 0.0,
+                    reason: String::new(),
+                }
+            }
+        } else {
+            SwitchGuardDecision {
+                triggered: false,
+                temporary_attenuation_db: 0.0,
+                unguarded_delta_db: 0.0,
+                reason: String::new(),
+            }
+        };
+
+        let bypass_guard_atten_db = if dec.triggered {
+            dec.temporary_attenuation_db
+        } else {
+            0.0
+        };
         if let Some(tx) = &self.cmd_tx {
-            let _ = tx.send(EngineCommand::SetGlobalBypass(bypass));
+            let _ = tx.send(EngineCommand::SetGlobalBypass {
+                bypass,
+                bypass_guard_atten_db,
+                release_ramp_ms: self.current_config.switch_guard.release_ramp_ms,
+            });
         }
+        if dec.triggered {
+            self.last_guard_decision = Some(dec.clone());
+        } else if !bypass {
+            if let Some(prev) = &mut self.last_guard_decision {
+                prev.triggered = false;
+                prev.temporary_attenuation_db = 0.0;
+            }
+        }
+        dec
     }
 
     pub fn set_generator(&mut self, cfg: GeneratorConfig) {
