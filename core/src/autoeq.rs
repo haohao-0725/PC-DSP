@@ -348,12 +348,13 @@ pub fn compute_autoeq(
     }
 
     let fir_taps = if cfg.generate_fir {
+        // Residual touch-up ONLY (subtract already-applied PEQ curve to avoid double correction!)
         let fir_gain_db: Vec<f64> = freqs_hz
             .iter()
             .enumerate()
             .map(|(i, &f)| {
                 if in_band(f) {
-                    let g = target_raw[i] - measured_aligned_db[i];
+                    let g = target_raw[i] - predicted_after_db[i];
                     if enforce_caps && f < lf_boost_floor {
                         g.min(0.0)
                     } else {
@@ -556,6 +557,44 @@ mod tests {
         assert!(
             unlocked_res.rmse_after_db < locked_res.rmse_after_db,
             "unlocked AutoEQ should achieve closer fit to deep dip"
+        );
+    }
+
+    #[test]
+    fn autoeq_fir_touchup_corrects_only_residual_not_double_peq() {
+        let freqs = log_freq_grid(20.0, 20_000.0, 180);
+        let peak = design_filter(FilterType::Peaking, 220.0, 8.0, 2.0, 48_000.0, BiquadTopology::StandardRbj).unwrap();
+        let mag: Vec<f64> = freqs.iter().map(|&f| peak.eval_magnitude_db(f, 48_000.0)).collect();
+        let fr = FrequencyResponse {
+            freqs_hz: freqs.clone(),
+            magnitude_db: mag,
+            wrapped_phase_deg: vec![0.0; freqs.len()],
+            unwrapped_phase_deg: vec![0.0; freqs.len()],
+            min_phase_deg: vec![0.0; freqs.len()],
+            excess_phase_deg: vec![0.0; freqs.len()],
+            group_delay_ms: vec![0.0; freqs.len()],
+        };
+        let cfg = AutoEqConfig {
+            target_curve: TargetCurve::Flat,
+            generate_fir: true,
+            fir_taps: 1024,
+            ..Default::default()
+        };
+        let res = compute_autoeq(&fr, &cfg, ChannelMask::Stereo).unwrap();
+        let taps = res.fir_taps.expect("FIR taps generated");
+        // Evaluate FIR gain at 220 Hz: because PEQ already removed the +8 dB peak, FIR residual
+        // gain at 220 Hz should stay near 0 dB (within +/- 2.5 dB), NEVER another -8 dB cut!
+        let mut re = 0.0;
+        let mut im = 0.0;
+        let w = 2.0 * std::f64::consts::PI * 220.0 / 48_000.0;
+        for (i, &h) in taps.iter().enumerate() {
+            re += h * (w * i as f64).cos();
+            im -= h * (w * i as f64).sin();
+        }
+        let fir_db_220 = linear_to_db(re.hypot(im));
+        assert!(
+            fir_db_220.abs() < 2.5,
+            "FIR double-corrected PEQ peak at 220 Hz: fir_db={fir_db_220:.2} dB"
         );
     }
 }
