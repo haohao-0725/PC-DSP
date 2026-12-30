@@ -1073,6 +1073,180 @@ impl Profile {
         }
     }
 
+    /// Create a dedicated Headphones-group profile from an electrical loopback differential
+    /// calibration (e.g., matching a wireless IEM transceiver to a wired reference).
+    pub fn factory_wireless_iem_calibrated(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        bands: Vec<PeqBand>,
+        fir_taps: Option<Vec<f64>>,
+        summary: CalibrationSummary,
+    ) -> Self {
+        let mut nodes = vec![
+            DspNode {
+                id: "in".into(),
+                label: "系統輸入".into(),
+                enabled: true,
+                x: 40.0,
+                y: 120.0,
+                kind: NodeKind::Input,
+            },
+            DspNode {
+                id: "preamp".into(),
+                label: "Auto-Headroom 前級".into(),
+                enabled: true,
+                x: 220.0,
+                y: 120.0,
+                kind: NodeKind::Preamp {
+                    gain_db: 0.0,
+                    auto_headroom: true,
+                    mono_sum: false,
+                    balance: 0.0,
+                    polarity_l: false,
+                    polarity_r: false,
+                },
+            },
+            DspNode {
+                id: "cal-eq".into(),
+                label: "無線 IEM 有線還原 EQ".into(),
+                enabled: true,
+                x: 430.0,
+                y: 120.0,
+                kind: NodeKind::CalibrationEq {
+                    locked: false,
+                    bands,
+                },
+            },
+        ];
+
+        let mut edges = vec![
+            DspEdge {
+                id: "e1".into(),
+                from_node: "in".into(),
+                from_port: 0,
+                to_node: "preamp".into(),
+                to_port: 0,
+                gain_db: 0.0,
+            },
+            DspEdge {
+                id: "e2".into(),
+                from_node: "preamp".into(),
+                from_port: 0,
+                to_node: "cal-eq".into(),
+                to_port: 0,
+                gain_db: 0.0,
+            },
+        ];
+
+        let mut prev_id = "cal-eq".to_string();
+        let mut next_x = 640.0;
+
+        if let Some(taps) = fir_taps {
+            if !taps.is_empty() {
+                nodes.push(DspNode {
+                    id: "fir".into(),
+                    label: "細部殘差 FIR".into(),
+                    enabled: true,
+                    x: next_x,
+                    y: 120.0,
+                    kind: NodeKind::FirConvolver {
+                        label: "IEM Loopback FIR".into(),
+                        phase_mode: FirPhaseMode::MinimumPhase,
+                        ir_path: None,
+                        taps_l: taps.clone(),
+                        taps_r: taps,
+                    },
+                });
+                edges.push(DspEdge {
+                    id: "e-fir".into(),
+                    from_node: prev_id,
+                    from_port: 0,
+                    to_node: "fir".into(),
+                    to_port: 0,
+                    gain_db: 0.0,
+                });
+                prev_id = "fir".to_string();
+                next_x += 200.0;
+            }
+        }
+
+        nodes.push(DspNode {
+            id: "tone-eq".into(),
+            label: "個人調音 EQ".into(),
+            enabled: false,
+            x: next_x,
+            y: 120.0,
+            kind: NodeKind::ToneEq { bands: Vec::new() },
+        });
+        edges.push(DspEdge {
+            id: "e-tone".into(),
+            from_node: prev_id,
+            from_port: 0,
+            to_node: "tone-eq".into(),
+            to_port: 0,
+            gain_db: 0.0,
+        });
+        next_x += 200.0;
+
+        nodes.push(DspNode {
+            id: "limiter".into(),
+            label: "True-Peak 安全限幅".into(),
+            enabled: true,
+            x: next_x,
+            y: 120.0,
+            kind: NodeKind::TruePeakLimiter {
+                ceiling_dbtp: -1.0,
+                release_ms: 60.0,
+                lookahead_ms: 2.0,
+            },
+        });
+        edges.push(DspEdge {
+            id: "e-lim".into(),
+            from_node: "tone-eq".into(),
+            from_port: 0,
+            to_node: "limiter".into(),
+            to_port: 0,
+            gain_db: 0.0,
+        });
+        next_x += 200.0;
+
+        nodes.push(DspNode {
+            id: "out".into(),
+            label: "硬體輸出".into(),
+            enabled: true,
+            x: next_x,
+            y: 120.0,
+            kind: NodeKind::Output,
+        });
+        edges.push(DspEdge {
+            id: "e-out".into(),
+            from_node: "limiter".into(),
+            from_port: 0,
+            to_node: "out".into(),
+            to_port: 0,
+            gain_db: 0.0,
+        });
+
+        Self {
+            id: id.into(),
+            name: name.into(),
+            output_group: OutputGroup::Headphones,
+            topology: SpeakerTopology::Stereo20,
+            graph: DspGraph { nodes, edges },
+            target_curve: TargetCurve::Flat,
+            guardrails: PhysicalGuardrailConfig {
+                max_boost_db: 12.0,
+                lf_cutoff_hz: 30.0,
+                max_q: 8.0,
+                ..PhysicalGuardrailConfig::default()
+            },
+            output_trim_db: 0.0,
+            hotkey: None,
+            notes: "由電氣迴路 A/B 比對自動產生：將無線 IEM 頻率響應還原至有線直連聽感（與喇叭切換時受音量保護）。".into(),
+            calibration_summary: Some(summary),
+        }
+    }
+
     /// Factory profile demonstrating a real **Parallel DAG** path: Clean Direct + Parallel `.nam` Tube Warmth!
     pub fn factory_parallel_tube_nam() -> Self {
         let graph = DspGraph {

@@ -57,10 +57,16 @@ const BUNDLED_EL84_CLEAN_NAM: &str =
     include_str!("../assets/nam/EL84_Tube_PowerAmp_Feather.nam");
 const BUNDLED_EL84_RICH_NAM: &str =
     include_str!("../assets/nam/EL84_Tube_PowerAmp_Rich_MV10.nam");
+const BUNDLED_EP_FLAT_AIRY_NAM: &str =
+    include_str!("../assets/nam/EP_Preamp_Flat_Airy_Lite.nam");
+const BUNDLED_EP_BRIGHT_BASS_NAM: &str =
+    include_str!("../assets/nam/EP_Preamp_Bright_Bass_Lite.nam");
 const BUNDLED_EP_MAGNETIC_NAM: &str =
     include_str!("../assets/nam/EP_Preamp_Warm_Magnetic_Lite.nam");
 const BUNDLED_EP_THICK_NAM: &str =
     include_str!("../assets/nam/EP_Preamp_Thick_Bass_Lite.nam");
+const BUNDLED_EL34_HEADPHONE_NAM: &str =
+    include_str!("../assets/nam/EL34_Clean_Tube_Headphone.nam");
 const BUNDLED_TWINVERB_NAM: &str =
     include_str!("../assets/nam/Fender_TwinVerb_Clean_Tube.nam");
 const BUNDLED_DELUXE_NAM: &str =
@@ -75,11 +81,20 @@ pub fn resolve_bundled_nam_json(uri: &str) -> Option<(&'static str, &'static str
         "builtin://EL84_Tube_PowerAmp_Rich_MV10.nam" => {
             Some(("EL84_Tube_PowerAmp_Rich_MV10.nam", BUNDLED_EL84_RICH_NAM))
         }
+        "builtin://EP_Preamp_Flat_Airy_Lite.nam" => {
+            Some(("EP_Preamp_Flat_Airy_Lite.nam", BUNDLED_EP_FLAT_AIRY_NAM))
+        }
+        "builtin://EP_Preamp_Bright_Bass_Lite.nam" => {
+            Some(("EP_Preamp_Bright_Bass_Lite.nam", BUNDLED_EP_BRIGHT_BASS_NAM))
+        }
         "builtin://EP_Preamp_Warm_Magnetic_Lite.nam" => {
             Some(("EP_Preamp_Warm_Magnetic_Lite.nam", BUNDLED_EP_MAGNETIC_NAM))
         }
         "builtin://EP_Preamp_Thick_Bass_Lite.nam" => {
             Some(("EP_Preamp_Thick_Bass_Lite.nam", BUNDLED_EP_THICK_NAM))
+        }
+        "builtin://EL34_Clean_Tube_Headphone.nam" => {
+            Some(("EL34_Clean_Tube_Headphone.nam", BUNDLED_EL34_HEADPHONE_NAM))
         }
         "builtin://Fender_TwinVerb_Clean_Tube.nam" => {
             Some(("Fender_TwinVerb_Clean_Tube.nam", BUNDLED_TWINVERB_NAM))
@@ -113,6 +128,36 @@ pub fn list_bundled_nam_models() -> Vec<BundledNamModel> {
             architecture: "WaveNet Feather".into(),
             cpu_tier: "極輕量".into(),
             parameter_count: 3026,
+        },
+        BundledNamModel {
+            uri: "builtin://EP_Preamp_Flat_Airy_Lite.nam".into(),
+            display_name: "EP-3 純淨 A 類 FET 前級（耳機通透首選）".into(),
+            tone_tag: "耳機推薦 · 通透".into(),
+            subtitle: "離散 FET 平直前級（無高低頻裁切）— 保留 IEM/耳機高解析細節與空氣感，注入細膩類比光澤".into(),
+            source: "GitHub: pelennor2170/NAM_models (Tudor N)".into(),
+            architecture: "WaveNet Lite".into(),
+            cpu_tier: "輕量".into(),
+            parameter_count: 6554,
+        },
+        BundledNamModel {
+            uri: "builtin://EP_Preamp_Bright_Bass_Lite.nam".into(),
+            display_name: "EP-3 復古雙補強前級（耳機厚暖＋空氣感）".into(),
+            tone_tag: "耳機推薦 · 飽滿".into(),
+            subtitle: "Vintage Bright + Bass 雙開模式 — 專為清爽監聽耳機（如 LAN 2 REF）補厚下盤並保留絲滑泛音".into(),
+            source: "GitHub: pelennor2170/NAM_models (Tudor N)".into(),
+            architecture: "WaveNet Lite".into(),
+            cpu_tier: "輕量".into(),
+            parameter_count: 6554,
+        },
+        BundledNamModel {
+            uri: "builtin://EL34_Clean_Tube_Headphone.nam".into(),
+            display_name: "EL34 / 12AX7 真空管耳擴風格（純淨清音管味）".into(),
+            tone_tag: "耳機推薦 · 管擴".into(),
+            subtitle: "無箱體純淨 EL34＋12AX7 真空管通道（Bugera 333 Clean · ESR 0.002）— 營造高級真空管耳擴的立體音場與綿密中頻".into(),
+            source: "GitHub: pelennor2170/NAM_models (Phillipe P)".into(),
+            architecture: "WaveNet Standard".into(),
+            cpu_tier: "標準".into(),
+            parameter_count: 13802,
         },
         BundledNamModel {
             uri: "builtin://EP_Preamp_Warm_Magnetic_Lite.nam".into(),
@@ -1512,7 +1557,7 @@ mod tests {
     #[test]
     fn bundled_real_community_nam_models_parse_and_process_cleanly() {
         let list = list_bundled_nam_models();
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 9);
         let n = 5120usize; // 4096-frame full WaveNet receptive field warmup + 1024-frame exact measurement
         let hot_amp = db_to_linear(-1.0); // Full-scale mastered music peak (-1 dBFS)
 

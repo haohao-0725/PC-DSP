@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.7"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.8"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.7</string>
-            <key>CFBundleVersion</key><string>1.1.7</string>
+            <key>CFBundleShortVersionString</key><string>1.1.8</string>
+            <key>CFBundleVersion</key><string>1.1.8</string>
           </dict>
           </plist>
           EOF
@@ -227,11 +227,11 @@ jobs:
 
           ---
 
-          ### ✨ v1.1.7 EQ 畫布編號控制點、滑鼠滾輪調 Q 值、高解析 768 點曲線與 192 頻段平滑 RTA
-          - **EQ 控制點編號一對一同步**：畫布上每個 EQ 節點直接標示 `1, 2, 3...` 編號徽章（選取與懸停自動置頂並加上光環高亮），與下方頻段清單左側編號完全同步，多頻段調校一目了然。
-          - **滑鼠停在控制點上直接滾輪調 Q 值**：將游標停留在任一 EQ 圓點上滾動滾輪即可對數等比調整該點 Q 值（往上變窄、往下變寬，按住 `Shift` 精細微調，並鎖定畫布滾動不誤捲外層頁面），直通零延遲就地熱更新引擎並即時顯示 HUD 讀數。
-          - **大幅提升 EQ 曲線與背景即時 RTA 頻譜細緻度**：EQ 頻率響應曲線由 `220` 點升級至 **`768` 點**（高 Q 窄峰谷平滑無折線）並加上 0 dB 微透明填色；即時 RTA 升級為 **`4096-pt FFT`＋`192` 條對數頻段（20 Hz–20 kHz）**，搭配低頻子 bin 線性內插、二次貝茲平滑曲線與漸層填色。
-          - **智慧化 EQ 圖例顯示**：一般 Stereo 立體聲模式僅顯示簡潔的 `EQ 頻率響應` 單一圖例並自動隱藏冗餘的 `R 聲道` 虛線；僅於存在左右獨立非對稱 EQ 時才對稱顯示 `L 聲道` 與 `R 聲道`。
+          ### ✨ v1.1.8 無線 IEM 電氣迴路比對校正（粉紅噪音抗漂移模式）、耳機專用 NAM 模型與即時訊號驅動硬體面板
+          - **新增「無線 IEM / 線材比對」附加工具**：位於左側「附加工具 → 無線 IEM 比對」，免人工耳、不套用麥克風 `.cal` 檔，靠音效卡迴路即可比對「有線直連」與「無線 IEM 發射／接收器」的頻響差異，自動計算 64-bit 反相補償 EQ（與選用最小相位 FIR 殘差修整）並一鍵存為耳機 Profile（內建 Auto-Headroom 與喇叭↔耳機切換音量保護）。
+          - **粉紅噪音 Welch 抗漂移頻譜平均（無線 IEM 推薦）**：採用 8192-point 50% 重疊 Welch 功率譜比值，徹底免疫無線發射／接收端晶振飄移與封包滑動，秒數越長（4–10 秒）曲線越平滑精準；ESS 掃頻模式同步升級為電氣專用短視窗並新增封包滑動失鎖警示、32-bit 輸入支援與 UHF 高低頻滾降懸崖自動保護。
+          - **新增 3 組耳機／IEM 專用全頻寬開源 `.nam` 模型（總計 9 組）**：加入 `EP-3 純淨 A 類 FET 前級`、`EP-3 復古雙補強前級（Bright+Bass）` 與 `EL34 / 12AX7 真空管耳擴風格`（全數通過 `-1 dBFS` THD ≤ 2.15% 與零削波實機自動校準）。
+          - **NAM 多款硬體面板自動切換與即時訊號光效**：依模型類型自動切換 4 款消光炭灰實拍硬體面板（EL84 單管、EP-3 雙盤帶機構、變壓器管耳擴、雙 12AX7 寶石燈），並以經過前級與 Auto-Headroom 後真正進站的節點即時電平驅動燈絲光暈、盤帶運轉與 12 段推動熱度表（零換行跳動排版）。
           EOF
 
       - uses: softprops/action-gh-release@v2

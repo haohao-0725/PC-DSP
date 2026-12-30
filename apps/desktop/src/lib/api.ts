@@ -10,9 +10,16 @@ import type {
   FrequencyResponse,
   GeneratorConfig,
   LoadedFirWav,
+  LoopbackAutoEqConfig,
+  LoopbackCalibrationOutput,
+  LoopbackCaptureEnvelope,
+  LoopbackCaptureRequest,
+  LoopbackCaptureRole,
+  LoopbackVerifyResult,
   MeasurementCaptureResult,
   NamModelInfo,
   OutputGroup,
+  PeqBand,
   PluginScanReport,
   Profile,
   ProfileCurveAnalysis,
@@ -106,6 +113,26 @@ export const api = {
     outputChannelStart: number;
     applyActiveProfile: boolean;
   }) => invoke<TransferFunctionResult>('run_dual_fft_check', params),
+  runLoopbackCapture: (role: LoopbackCaptureRole, request: LoopbackCaptureRequest) =>
+    invoke<LoopbackCaptureEnvelope>('run_loopback_capture', { role, request }),
+  computeLoopbackCalibration: (config: LoopbackAutoEqConfig) =>
+    invoke<LoopbackCalibrationOutput>('compute_loopback_calibration', { config }),
+  verifyLoopbackCalibration: (params: {
+    bands: PeqBand[];
+    firTaps: number[] | null;
+    request: LoopbackCaptureRequest;
+    minFreqHz: number;
+    maxFreqHz: number;
+  }) => invoke<LoopbackVerifyResult>('verify_loopback_calibration', params),
+  saveLoopbackProfile: (params: {
+    name: string;
+    bands: PeqBand[];
+    firTaps: number[] | null;
+    rmseBeforeDb: number;
+    rmseAfterDb: number;
+    maxDevAfterDb: number;
+    verified: boolean;
+  }) => invoke<ProfileMutationResponse>('save_loopback_profile', params),
   inspectNamModel: (filePath: string) => invoke<NamModelInfo>('inspect_nam_model', { filePath }),
   loadFirWav: (filePath: string) => invoke<LoadedFirWav>('load_fir_wav', { filePath }),
   scanExternalPlugins: () => invoke<PluginScanReport>('scan_external_plugins'),
