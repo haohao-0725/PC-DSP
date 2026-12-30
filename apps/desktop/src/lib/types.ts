@@ -515,6 +515,7 @@ export interface PluginScanReport {
 }
 
 export type LoopbackCaptureRole = 'reference' | 'dut';
+export type LoopbackMeasurementMode = 'pinkNoiseWelch' | 'essSweep';
 
 export interface LoopbackCaptureRequest {
   inputDeviceName: string | null;
@@ -525,11 +526,13 @@ export interface LoopbackCaptureRequest {
   sampleRateHz: number;
   levelDbfs: number;
   durationS: number;
+  measurementMode: LoopbackMeasurementMode;
   useSimulatedWireless: boolean;
 }
 
 export interface LoopbackCaptureResult {
   role: LoopbackCaptureRole;
+  measurementMode: LoopbackMeasurementMode;
   rawFr: FrequencyResponse;
   smoothedFr: FrequencyResponse;
   arrivalMs: number;
@@ -537,11 +540,15 @@ export interface LoopbackCaptureResult {
   inputPeakDbfs: number;
   inputClipped: boolean;
   inputTooQuiet: boolean;
+  deconvUnstable: boolean;
+  deconvWarning: string | null;
   thdAt1kPct: number;
   simulated: boolean;
 }
 
 export interface LoopbackDiffResult {
+  measurementMode: LoopbackMeasurementMode;
+  latencyValid: boolean;
   freqsHz: number[];
   referenceDb: number[];
   dutDb: number[];

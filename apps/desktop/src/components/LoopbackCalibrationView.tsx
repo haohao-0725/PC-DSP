@@ -20,6 +20,7 @@ import type {
   LoopbackCaptureRequest,
   LoopbackCaptureResult,
   LoopbackDiffResult,
+  LoopbackMeasurementMode,
   LoopbackVerifyResult,
   Profile,
   SwitchGuardDecision,
@@ -39,6 +40,14 @@ function CaptureLevelBadge({ capture }: { capture: LoopbackCaptureResult }) {
       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#e5484d]/20 border border-[#e5484d]/40 text-[#e5484d] font-mono-num text-[11px]">
         <AlertTriangle className="w-3 h-3" />
         過載削波 {capture.inputPeakDbfs.toFixed(1)} dBFS（請轉小音量重測）
+      </span>
+    );
+  }
+  if (capture.deconvUnstable) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#e5484d]/20 border border-[#e5484d]/40 text-[#fca5a5] text-[11px]">
+        <AlertTriangle className="w-3 h-3 shrink-0" />
+        {capture.deconvWarning ?? '量測訊號不穩定，建議改用「粉紅噪音抗漂移模式」'}
       </span>
     );
   }
@@ -65,11 +74,13 @@ export function LoopbackCalibrationView({
   onStatusMessage,
 }: LoopbackCalibrationViewProps) {
   const [useSimulated, setUseSimulated] = useState(false);
+  const [measurementMode, setMeasurementMode] =
+    useState<LoopbackMeasurementMode>('pinkNoiseWelch');
   const [inputDevice, setInputDevice] = useState('');
   const [inputChannel, setInputChannel] = useState(0);
   const [outputDevice, setOutputDevice] = useState('');
   const [levelDbfs, setLevelDbfs] = useState(-15);
-  const [durationS, setDurationS] = useState(2.5);
+  const [durationS, setDurationS] = useState(4.0);
 
   const [refCapture, setRefCapture] = useState<LoopbackCaptureResult | null>(null);
   const [dutCapture, setDutCapture] = useState<LoopbackCaptureResult | null>(null);
@@ -105,6 +116,17 @@ export function LoopbackCalibrationView({
     }
   }, [inventory, inputDevice, outputDevice]);
 
+  const handleSelectMode = (nextMode: LoopbackMeasurementMode) => {
+    if (nextMode === measurementMode) return;
+    setMeasurementMode(nextMode);
+    setDurationS(nextMode === 'pinkNoiseWelch' ? 4.0 : 2.0);
+    setRefCapture(null);
+    setDutCapture(null);
+    setDiff(null);
+    setAutoeq(null);
+    setVerified(null);
+  };
+
   const buildRequest = (): LoopbackCaptureRequest => ({
     inputDeviceName: inputDevice || null,
     inputChannelIndex: inputChannel,
@@ -114,14 +136,17 @@ export function LoopbackCalibrationView({
     sampleRateHz: Math.max(44100, sampleRateHz),
     levelDbfs,
     durationS,
+    measurementMode,
     useSimulatedWireless: useSimulated,
   });
 
   const handleCapture = async (role: 'reference' | 'dut') => {
+    const modeLabel =
+      measurementMode === 'pinkNoiseWelch' ? '粉紅噪音 Welch 頻譜平均' : 'ESS 掃頻';
     setBusy(
       role === 'reference'
-        ? '正在執行步驟 1：有線基準電氣迴路 ESS 掃頻…'
-        : '正在執行步驟 2：無線 IEM 電氣迴路 ESS 掃頻…',
+        ? `正在執行步驟 1：有線基準 ${modeLabel}…`
+        : `正在執行步驟 2：無線 IEM ${modeLabel}…`,
     );
     try {
       const env = await api.runLoopbackCapture(role, buildRequest());
@@ -133,14 +158,27 @@ export function LoopbackCalibrationView({
       setAutoeq(null);
       setVerified(null);
 
+      if (env.capture.deconvUnstable && env.capture.deconvWarning) {
+        onStatusMessage(`⚠ ${env.capture.deconvWarning}`);
+        if (env.diff) {
+          setDiff(env.diff);
+          setMinFreqHz(Math.round(env.diff.recommendedMinHz));
+          setMaxFreqHz(Math.round(env.diff.recommendedMaxHz));
+        }
+        return;
+      }
+
       if (env.diff) {
         setDiff(env.diff);
         setMinFreqHz(Math.round(env.diff.recommendedMinHz));
         setMaxFreqHz(Math.round(env.diff.recommendedMaxHz));
+        const latText = env.diff.latencyValid
+          ? `，無線額外延遲 ${env.diff.extraLatencyMs >= 0 ? '+' : ''}${env.diff.extraLatencyMs.toFixed(
+              2,
+            )} ms`
+          : '（粉紅噪音抗漂移模式）';
         onStatusMessage(
-          `A/B 差分完成：誤差 RMSE ${env.diff.rmseDiffDb.toFixed(2)} dB，無線額外延遲 ${
-            env.diff.extraLatencyMs >= 0 ? '+' : ''
-          }${env.diff.extraLatencyMs.toFixed(2)} ms，建議校正頻段 ${Math.round(
+          `A/B 差分完成：誤差 RMSE ${env.diff.rmseDiffDb.toFixed(2)} dB${latText}，建議校正頻段 ${Math.round(
             env.diff.recommendedMinHz,
           )} Hz – ${(env.diff.recommendedMaxHz / 1000).toFixed(1)} kHz`,
         );
@@ -153,7 +191,7 @@ export function LoopbackCalibrationView({
         );
       }
     } catch (err) {
-      onStatusMessage(`迴路掃頻失敗：${String(err)}`);
+      onStatusMessage(`迴路量測失敗：${String(err)}`);
     } finally {
       setBusy(null);
     }
@@ -348,8 +386,9 @@ export function LoopbackCalibrationView({
             <div className="bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] rounded px-3 py-2">
               <div className="text-[11px] text-[#737c8a]">無線額外延遲</div>
               <div className="font-mono-num text-sm font-semibold text-[#eceff4] mt-0.5">
-                {diff.extraLatencyMs >= 0 ? '+' : ''}
-                {diff.extraLatencyMs.toFixed(2)} ms
+                {diff.latencyValid
+                  ? `${diff.extraLatencyMs >= 0 ? '+' : ''}${diff.extraLatencyMs.toFixed(2)} ms`
+                  : '抗漂移模式'}
               </div>
             </div>
             <div className="bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] rounded px-3 py-2">
@@ -361,7 +400,9 @@ export function LoopbackCalibrationView({
             <div className="bg-[#0d0f12] border border-[rgba(236,239,244,0.08)] rounded px-3 py-2">
               <div className="text-[11px] text-[#737c8a]">無線鏈路 1 kHz THD</div>
               <div className="font-mono-num text-sm font-semibold text-[#eceff4] mt-0.5">
-                {dutCapture ? `${dutCapture.thdAt1kPct.toFixed(2)}%` : '--'}
+                {dutCapture && dutCapture.measurementMode === 'essSweep'
+                  ? `${dutCapture.thdAt1kPct.toFixed(2)}%`
+                  : 'ESS 模式可測'}
               </div>
             </div>
           </div>
@@ -400,6 +441,49 @@ export function LoopbackCalibrationView({
               />
               <span>離線模擬 UHF 無線 IEM（免接線試跑）</span>
             </label>
+          </div>
+
+          {/* Measurement Engine Mode Switcher: Pink Noise Welch (Recommended) vs ESS Sweep */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => handleSelectMode('pinkNoiseWelch')}
+              className={`p-2.5 rounded border text-left transition-colors cursor-pointer ${
+                measurementMode === 'pinkNoiseWelch'
+                  ? 'bg-[#38bdf8]/15 border-[#38bdf8]/60 text-[#eceff4]'
+                  : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:border-[rgba(236,239,244,0.22)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-semibold text-xs">粉紅噪音 Welch 平均</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#34c77b]/20 text-[#34c77b]">
+                  無線推薦
+                </span>
+              </div>
+              <div className="text-[11px] text-[#a0a8b4] mt-1 leading-snug">
+                完全免疫無線時鐘飄移與封包滑動；時間拉越長（4–8 秒）曲線越平滑準確。
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSelectMode('essSweep')}
+              className={`p-2.5 rounded border text-left transition-colors cursor-pointer ${
+                measurementMode === 'essSweep'
+                  ? 'bg-[#f59e0b]/15 border-[#f59e0b]/60 text-[#eceff4]'
+                  : 'bg-[#0d0f12] border-[rgba(236,239,244,0.1)] text-[#a0a8b4] hover:border-[rgba(236,239,244,0.22)]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-semibold text-xs">ESS 指數掃頻</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#20242b] text-[#a0a8b4]">
+                  含延遲與 THD
+                </span>
+              </div>
+              <div className="text-[11px] text-[#a0a8b4] mt-1 leading-snug">
+                可額外量出無線延遲 ms 與諧波失真；無線鏈路建議保持 1.5–2.5 秒防掉包。
+              </div>
+            </button>
           </div>
 
           {!useSimulated && (
@@ -460,11 +544,13 @@ export function LoopbackCalibrationView({
                   />
                 </label>
                 <label className="space-y-1 block">
-                  <span className="text-[#a0a8b4] text-[11px]">長度 (秒)</span>
+                  <span className="text-[#a0a8b4] text-[11px]">
+                    長度 (秒{measurementMode === 'pinkNoiseWelch' ? ' · 越長越平滑' : ' · 建議 ≤2.5s'})
+                  </span>
                   <input
                     type="number"
-                    min={1.0}
-                    max={5.0}
+                    min={measurementMode === 'pinkNoiseWelch' ? 1.5 : 1.0}
+                    max={measurementMode === 'pinkNoiseWelch' ? 10.0 : 5.0}
                     step={0.5}
                     value={durationS}
                     onChange={(e) => setDurationS(Number(e.target.value))}
@@ -498,7 +584,9 @@ export function LoopbackCalibrationView({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[rgba(236,239,244,0.06)]">
                 <CaptureLevelBadge capture={refCapture} />
                 <span className="font-mono-num text-[11px] text-[#737c8a]">
-                  抵達 {refCapture.arrivalMs.toFixed(2)} ms · THD {refCapture.thdAt1kPct.toFixed(2)}%
+                  {refCapture.measurementMode === 'essSweep'
+                    ? `抵達 ${refCapture.arrivalMs.toFixed(2)} ms · THD ${refCapture.thdAt1kPct.toFixed(2)}%`
+                    : 'Welch 8192-FFT 功率平均'}
                 </span>
               </div>
             )}
@@ -527,7 +615,9 @@ export function LoopbackCalibrationView({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[rgba(236,239,244,0.06)]">
                 <CaptureLevelBadge capture={dutCapture} />
                 <span className="font-mono-num text-[11px] text-[#737c8a]">
-                  抵達 {dutCapture.arrivalMs.toFixed(2)} ms · THD {dutCapture.thdAt1kPct.toFixed(2)}%
+                  {dutCapture.measurementMode === 'essSweep'
+                    ? `抵達 ${dutCapture.arrivalMs.toFixed(2)} ms · THD ${dutCapture.thdAt1kPct.toFixed(2)}%`
+                    : 'Welch 8192-FFT 功率平均'}
                 </span>
               </div>
             )}

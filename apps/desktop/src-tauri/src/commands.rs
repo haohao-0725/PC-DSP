@@ -26,7 +26,7 @@ use pcdsp_core::{
     log_freq_grid,
     loopback::{
         compute_loopback_autoeq, compute_loopback_differential, LoopbackAutoEqConfig,
-        LoopbackDiffResult,
+        LoopbackDiffResult, LoopbackMeasurementMode,
     },
     model::{CalibrationSummary, NodeKind, OutputGroup, PhysicalWarning, Profile},
     safety::SwitchGuardDecision,
@@ -1037,15 +1037,25 @@ pub async fn run_loopback_capture(
         }
 
         let diff = match (&g.last_loopback_ref, &g.last_loopback_dut) {
-            (Some(r), Some(d)) => compute_loopback_differential(
-                &r.raw_fr,
-                r.arrival_ms,
-                &d.raw_fr,
-                d.arrival_ms,
-                request.sample_rate_hz.clamp(44_100, 192_000) as f64,
-                SmoothingMode::Octave1_12,
-            )
-            .ok(),
+            (Some(r), Some(d)) => {
+                let mode = if r.measurement_mode == LoopbackMeasurementMode::EssSweep
+                    && d.measurement_mode == LoopbackMeasurementMode::EssSweep
+                {
+                    LoopbackMeasurementMode::EssSweep
+                } else {
+                    LoopbackMeasurementMode::PinkNoiseWelch
+                };
+                compute_loopback_differential(
+                    &r.raw_fr,
+                    r.arrival_ms,
+                    &d.raw_fr,
+                    d.arrival_ms,
+                    request.sample_rate_hz.clamp(44_100, 192_000) as f64,
+                    SmoothingMode::Octave1_12,
+                    mode,
+                )
+                .ok()
+            }
             _ => None,
         };
 
@@ -1073,6 +1083,14 @@ pub fn compute_loopback_calibration(
         (r, d)
     };
 
+    let mode = if ref_cap.measurement_mode == LoopbackMeasurementMode::EssSweep
+        && dut_cap.measurement_mode == LoopbackMeasurementMode::EssSweep
+    {
+        LoopbackMeasurementMode::EssSweep
+    } else {
+        LoopbackMeasurementMode::PinkNoiseWelch
+    };
+
     let diff = compute_loopback_differential(
         &ref_cap.raw_fr,
         ref_cap.arrival_ms,
@@ -1080,6 +1098,7 @@ pub fn compute_loopback_calibration(
         dut_cap.arrival_ms,
         config.sample_rate_hz.clamp(44_100.0, 192_000.0),
         SmoothingMode::Octave1_12,
+        mode,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1119,6 +1138,13 @@ pub async fn verify_loopback_calibration(
         };
 
         let fs = request.sample_rate_hz.clamp(44_100, 192_000) as f64;
+        let before_mode = if ref_cap.measurement_mode == LoopbackMeasurementMode::EssSweep
+            && dut_cap.measurement_mode == LoopbackMeasurementMode::EssSweep
+        {
+            LoopbackMeasurementMode::EssSweep
+        } else {
+            LoopbackMeasurementMode::PinkNoiseWelch
+        };
         let before_diff = compute_loopback_differential(
             &ref_cap.raw_fr,
             ref_cap.arrival_ms,
@@ -1126,6 +1152,7 @@ pub async fn verify_loopback_calibration(
             dut_cap.arrival_ms,
             fs,
             SmoothingMode::Octave1_12,
+            before_mode,
         )
         .map_err(|e| e.to_string());
 

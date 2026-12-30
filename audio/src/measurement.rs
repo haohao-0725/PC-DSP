@@ -14,7 +14,10 @@ use pcdsp_core::{
     codec::MicCalibration,
     filter::{design_filter, BiquadState, BiquadTopology, ChannelMask, FilterType, PeqBand},
     linear_to_db,
-    loopback::{compute_loopback_differential, LoopbackDiffResult},
+    loopback::{
+        analyze_pink_noise_welch_response, compute_loopback_differential, LoopbackDiffResult,
+        LoopbackMeasurementMode,
+    },
     model::{CalibrationSummary, NodeKind, Profile},
 };
 use ringbuf::traits::{Consumer, Producer, Split};
@@ -469,7 +472,8 @@ fn capture_hardware_full_duplex(
     let play_l_hw = resample_linear(play_l, expected_sr, out_sr);
     let play_r_hw = resample_linear(play_r, expected_sr, out_sr);
     let duration_s = play_l_hw.len() as f64 / out_sr.max(8000) as f64;
-    let expected_in_frames = ((duration_s * in_sr as f64).ceil() as usize) + 8192;
+    let tail_margin = ((0.8 * in_sr as f64).ceil() as usize).max(24_576);
+    let expected_in_frames = ((duration_s * in_sr as f64).ceil() as usize) + tail_margin;
 
     // Lock-free SPSC ring buffer so the real-time cpal capture callback NEVER locks a Mutex or allocates!
     let rb = HeapRb::<f64>::new(expected_in_frames + 16_384);
@@ -624,7 +628,7 @@ pub enum LoopbackCaptureRole {
     Dut,
 }
 
-/// Request payload for capturing an electrical loopback sweep (no mic calibration applied).
+/// Request payload for capturing an electrical loopback test (no mic calibration applied).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoopbackCaptureRequest {
@@ -636,15 +640,18 @@ pub struct LoopbackCaptureRequest {
     pub sample_rate_hz: u32,
     pub level_dbfs: f64,
     pub duration_s: f64,
+    #[serde(default)]
+    pub measurement_mode: LoopbackMeasurementMode,
     /// Deterministic dry-run simulator modeling a budget UHF stereo IEM transceiver vs. direct wire.
     pub use_simulated_wireless: bool,
 }
 
-/// Electrical loopback capture result with input-gain clipping diagnostics and arrival timing.
+/// Electrical loopback capture result with input-gain clipping & deconvolution stability diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoopbackCaptureResult {
     pub role: LoopbackCaptureRole,
+    pub measurement_mode: LoopbackMeasurementMode,
     pub raw_fr: FrequencyResponse,
     pub smoothed_fr: FrequencyResponse,
     pub arrival_ms: f64,
@@ -652,6 +659,8 @@ pub struct LoopbackCaptureResult {
     pub input_peak_dbfs: f64,
     pub input_clipped: bool,
     pub input_too_quiet: bool,
+    pub deconv_unstable: bool,
+    pub deconv_warning: Option<String>,
     pub thd_at_1k_pct: f64,
     pub simulated: bool,
 }
@@ -705,7 +714,8 @@ fn simulate_electrical_chain(input: &[f64], fs: f64, is_wireless_dut: bool) -> V
     out
 }
 
-/// Run an electrical loopback ESS sweep capture without applying any microphone calibration file.
+/// Run an electrical loopback capture (either clock-drift-immune Pink Noise Welch PSD or Farina ESS)
+/// without applying any microphone calibration file.
 pub fn run_electrical_loopback_capture(
     role: LoopbackCaptureRole,
     req: &LoopbackCaptureRequest,
@@ -713,6 +723,108 @@ pub fn run_electrical_loopback_capture(
 ) -> Result<LoopbackCaptureResult, AudioError> {
     let sr = req.sample_rate_hz.clamp(44_100, 192_000);
     let fs = sr as f64;
+
+    if req.measurement_mode == LoopbackMeasurementMode::PinkNoiseWelch {
+        let active_dur_s = req.duration_s.clamp(1.5, 10.0);
+        let active_frames = (active_dur_s * fs).round() as usize;
+        let tail_silence_frames = (0.30 * fs).round() as usize;
+        let lead_skip_frames = (0.20 * fs).round() as usize;
+        let total_frames = active_frames + tail_silence_frames;
+
+        let mut gen = SignalGenerator::new(fs);
+        gen.set_config(GeneratorConfig {
+            mode: GeneratorMode::PinkNoise,
+            channel: GeneratorChannel::Stereo,
+            level_dbfs: req.level_dbfs.clamp(-36.0, -6.0),
+            safety_ceiling_dbfs: -3.0,
+            ..Default::default()
+        });
+        let mut ref_mono = vec![0.0_f64; total_frames];
+        let mut dummy_r = vec![0.0_f64; active_frames];
+        gen.generate_block(&mut ref_mono[..active_frames], &mut dummy_r);
+        // Smooth 15 ms cosine fade-in / fade-out on pink noise burst to prevent click transients
+        let fade = ((0.015 * fs) as usize).min(active_frames / 8);
+        for i in 0..fade {
+            let w = 0.5 * (1.0 - (std::f64::consts::PI * i as f64 / fade as f64).cos());
+            ref_mono[i] *= w;
+            ref_mono[active_frames - 1 - i] *= w;
+        }
+
+        let (play_l, play_r) = if let Some(prof) = compensation_profile {
+            let mut engine = DualSlotDspEngine::new(prof, fs, 512)?;
+            let (src_l, src_r) = route_sweep_channels(&ref_mono, req.sweep_channel);
+            let mut out_l = vec![0.0_f64; src_l.len()];
+            let mut out_r = vec![0.0_f64; src_r.len()];
+            engine.process_block(&src_l, &src_r, &mut out_l, &mut out_r);
+            (out_l, out_r)
+        } else {
+            route_sweep_channels(&ref_mono, req.sweep_channel)
+        };
+
+        let recorded = if req.use_simulated_wireless {
+            let mono: Vec<f64> = play_l
+                .iter()
+                .zip(play_r.iter())
+                .map(|(&l, &r)| {
+                    if l.abs() > 1e-12 && r.abs() > 1e-12 {
+                        0.5 * (l + r)
+                    } else {
+                        l + r
+                    }
+                })
+                .collect();
+            simulate_electrical_chain(&mono, fs, role == LoopbackCaptureRole::Dut)
+        } else {
+            capture_hardware_full_duplex(
+                req.input_device_name.as_deref(),
+                req.input_channel_index,
+                req.output_device_name.as_deref(),
+                req.output_channel_start,
+                &play_l,
+                &play_r,
+                sr,
+            )?
+        };
+
+        let peak_lin = recorded.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let input_peak_dbfs = linear_to_db(peak_lin);
+        let input_clipped = input_peak_dbfs >= -0.5;
+        let input_too_quiet = input_peak_dbfs < -42.0;
+
+        let (raw_fr, snr_db) = analyze_pink_noise_welch_response(
+            &ref_mono,
+            &recorded,
+            sr,
+            lead_skip_frames,
+            tail_silence_frames,
+            240,
+        )?;
+        let smoothed_fr = smooth_frequency_response(&raw_fr, SmoothingMode::Octave1_12);
+        let deconv_unstable = snr_db < 15.0;
+        let deconv_warning = if deconv_unstable {
+            Some("訊噪比過低（< 15 dB），請確認音訊線與無線發射／接收器已開機並調大輸出音量。".to_string())
+        } else {
+            None
+        };
+
+        return Ok(LoopbackCaptureResult {
+            role,
+            measurement_mode: LoopbackMeasurementMode::PinkNoiseWelch,
+            raw_fr,
+            smoothed_fr,
+            arrival_ms: 0.0,
+            snr_db,
+            input_peak_dbfs,
+            input_clipped,
+            input_too_quiet,
+            deconv_unstable,
+            deconv_warning,
+            thd_at_1k_pct: 0.0,
+            simulated: req.use_simulated_wireless,
+        });
+    }
+
+    // Farina ESS Sweep mode (with dedicated short electrical IR window & packet-slip detection!)
     let ess_cfg = EssConfig {
         sample_rate_hz: sr,
         start_hz: 20.0,
@@ -767,8 +879,37 @@ pub fn run_electrical_loopback_capture(
     let input_too_quiet = input_peak_dbfs < -42.0;
 
     let bundle = deconvolve_ess(&recorded, &ess)?;
-    // Pure electrical path has no acoustic room reflections -> no FDW truncation needed!
-    let raw_fr = analyze_impulse_response(&bundle.ir, None, None, 240)?;
+
+    // Detect wireless packet slips / split impulses (where half the sweep locks cleanly at high SNR
+    // while the other half shifts by > 3.5 ms, causing violent +/-12 dB comb ripples!)
+    let peak_i = bundle.raw_peak_index;
+    let main_amp = bundle.ir.peak_amplitude.max(1e-12);
+    let excl = ((0.0035 * fs) as usize).max(32);
+    let span = ((0.220 * fs) as usize).min(bundle.raw_deconv.len() / 2);
+    let scan_lo = peak_i.saturating_sub(span);
+    let scan_hi = (peak_i + span).min(bundle.raw_deconv.len());
+    let mut secondary_amp = 0.0_f64;
+    for (idx, &v) in bundle.raw_deconv[scan_lo..scan_hi].iter().enumerate() {
+        let abs_idx = scan_lo + idx;
+        if abs_idx.abs_diff(peak_i) > excl {
+            secondary_amp = secondary_amp.max(v.abs());
+        }
+    }
+    let secondary_ratio = secondary_amp / main_amp;
+
+    // Trim electrical IR to clean 75 ms window (20 ms pre + 55 ms post) instead of 350 ms room tail,
+    // rejecting ~9 dB of excess UHF RF noise floor while preserving full 20 Hz sinc resolution!
+    let mut elec_ir = bundle.ir.clone();
+    let keep_pre = ((0.020 * fs) as usize).min(elec_ir.peak_index);
+    let keep_post = ((0.055 * fs) as usize).min(elec_ir.samples.len().saturating_sub(elec_ir.peak_index));
+    let slice_start = elec_ir.peak_index - keep_pre;
+    let slice_end = elec_ir.peak_index + keep_post;
+    if slice_end > slice_start + 64 {
+        elec_ir.samples = elec_ir.samples[slice_start..slice_end].to_vec();
+        elec_ir.peak_index = keep_pre;
+    }
+
+    let raw_fr = analyze_impulse_response(&elec_ir, None, None, 240)?;
     let smoothed_fr = smooth_frequency_response(&raw_fr, SmoothingMode::Octave1_12);
     let thd = extract_harmonic_distortion(&bundle, &ess)?;
     let thd_at_1k_pct = thd
@@ -779,8 +920,29 @@ pub fn run_electrical_loopback_capture(
         .and_then(|(i, _)| thd.thd_percent.get(i).copied())
         .unwrap_or(0.0);
 
+    let (deconv_unstable, deconv_warning) = if bundle.ir.snr_db < 22.0 {
+        (
+            true,
+            Some(format!(
+                "ESS 反捲積訊噪比偏低 ({:.0} dB)，可能失鎖或無線訊號中斷；建議改用「粉紅噪音抗漂移模式」或重測。",
+                bundle.ir.snr_db
+            )),
+        )
+    } else if secondary_ratio > 0.18 {
+        (
+            true,
+            Some(format!(
+                "偵測到無線封包滑動／時鐘飄移（次峰比 {:.0}%），長秒數 ESS 已分裂失準！請改用「粉紅噪音抗漂移模式」或縮短 ESS 至 1.5–2.5 秒。",
+                secondary_ratio * 100.0
+            )),
+        )
+    } else {
+        (false, None)
+    };
+
     Ok(LoopbackCaptureResult {
         role,
+        measurement_mode: LoopbackMeasurementMode::EssSweep,
         raw_fr,
         smoothed_fr,
         arrival_ms: bundle.ir.arrival_ms,
@@ -788,6 +950,8 @@ pub fn run_electrical_loopback_capture(
         input_peak_dbfs,
         input_clipped,
         input_too_quiet,
+        deconv_unstable,
+        deconv_warning,
         thd_at_1k_pct,
         simulated: req.use_simulated_wireless,
     })
@@ -834,6 +998,7 @@ pub fn verify_loopback_compensation(
         after_capture.arrival_ms,
         fs,
         SmoothingMode::Octave1_12,
+        verify_req.measurement_mode,
     )?;
 
     let band_stats = |diff: &LoopbackDiffResult| -> (f64, f64) {
@@ -880,6 +1045,7 @@ mod tests {
             sample_rate_hz: 48_000,
             level_dbfs: -15.0,
             duration_s: 1.5,
+            measurement_mode: LoopbackMeasurementMode::EssSweep,
             use_simulated_wireless: true,
         };
 
@@ -888,8 +1054,8 @@ mod tests {
         let wireless = run_electrical_loopback_capture(LoopbackCaptureRole::Dut, &req, None)
             .expect("wireless DUT sweep");
 
-        assert!(!wired.input_clipped && !wired.input_too_quiet);
-        assert!(!wireless.input_clipped && !wireless.input_too_quiet);
+        assert!(!wired.input_clipped && !wired.input_too_quiet && !wired.deconv_unstable);
+        assert!(!wireless.input_clipped && !wireless.input_too_quiet && !wireless.deconv_unstable);
 
         let diff = compute_loopback_differential(
             &wired.raw_fr,
@@ -898,6 +1064,7 @@ mod tests {
             wireless.arrival_ms,
             48_000.0,
             SmoothingMode::Octave1_12,
+            LoopbackMeasurementMode::EssSweep,
         )
         .expect("differential curve");
 
@@ -929,6 +1096,66 @@ mod tests {
         assert!(
             verified.rmse_after_db < verified.rmse_before_db * 0.45,
             "loopback verification RMSE should drop sharply: {:.2} -> {:.2} dB",
+            verified.rmse_before_db,
+            verified.rmse_after_db
+        );
+    }
+
+    #[test]
+    fn simulated_uhf_wireless_iem_pink_noise_welch_converges_cleanly() {
+        let req = LoopbackCaptureRequest {
+            input_device_name: None,
+            input_channel_index: 0,
+            output_device_name: None,
+            output_channel_start: 0,
+            sweep_channel: GeneratorChannel::Stereo,
+            sample_rate_hz: 48_000,
+            level_dbfs: -15.0,
+            duration_s: 4.0,
+            measurement_mode: LoopbackMeasurementMode::PinkNoiseWelch,
+            use_simulated_wireless: true,
+        };
+
+        let wired = run_electrical_loopback_capture(LoopbackCaptureRole::Reference, &req, None)
+            .expect("wired pink noise capture");
+        let wireless = run_electrical_loopback_capture(LoopbackCaptureRole::Dut, &req, None)
+            .expect("wireless pink noise capture");
+        assert!(!wired.deconv_unstable && !wireless.deconv_unstable);
+
+        let diff = compute_loopback_differential(
+            &wired.raw_fr,
+            wired.arrival_ms,
+            &wireless.raw_fr,
+            wireless.arrival_ms,
+            48_000.0,
+            SmoothingMode::Octave1_12,
+            LoopbackMeasurementMode::PinkNoiseWelch,
+        )
+        .expect("pink noise differential");
+        assert!(!diff.latency_valid);
+        assert!(diff.rmse_diff_db > 1.0);
+
+        let cfg = LoopbackAutoEqConfig {
+            sample_rate_hz: 48_000.0,
+            min_freq_hz: diff.recommended_min_hz,
+            max_freq_hz: diff.recommended_max_hz,
+            ..Default::default()
+        };
+        let autoeq = compute_loopback_autoeq(&diff, &cfg).expect("pink noise AutoEQ");
+        let verified = verify_loopback_compensation(
+            &wired,
+            &diff,
+            &autoeq.bands,
+            autoeq.fir_taps.as_deref(),
+            &req,
+            cfg.min_freq_hz,
+            cfg.max_freq_hz,
+        )
+        .expect("pink noise verify");
+
+        assert!(
+            verified.rmse_after_db < verified.rmse_before_db * 0.50,
+            "pink noise Welch verify RMSE should drop cleanly: {:.2} -> {:.2} dB",
             verified.rmse_before_db,
             verified.rmse_after_db
         );

@@ -1,6 +1,9 @@
 import { useEffect, useRef } from 'react';
-import { CheckCircle2, FileAudio, Flame, HelpCircle, Plug, RefreshCw, Sparkles } from 'lucide-react';
+import { CheckCircle2, Disc3, FileAudio, Flame, HelpCircle, Plug, RefreshCw, Sparkles } from 'lucide-react';
 import tubeFaceplateImg from '../assets/vacuum-tube.jpg';
+import ep3TapeFaceplateImg from '../assets/ep3-tape-preamp.jpg';
+import tubeHeadphoneFaceplateImg from '../assets/hifi-tube-headphone-amp.jpg';
+import americanAmpFaceplateImg from '../assets/american-clean-amp.jpg';
 import type {
   BundledNamModel,
   CrossoverSlope,
@@ -701,8 +704,77 @@ export function LinkwitzTransformVisualEditor({
 }
 
 // =========================================================================
-// 4. NAM Vacuum Tube Visual Faceplate (6 Real Community .nam + Live Status!)
+// 4. NAM Multi-Hardware Visual Faceplate (Signal-Reactive Filament / Tape FX!)
 // =========================================================================
+
+type NamHardwareFamily = 'el84Tube' | 'ep3Tape' | 'headphoneTube' | 'americanTube' | 'custom';
+
+interface NamHardwareVisualMeta {
+  family: NamHardwareFamily;
+  image: string;
+  badge: string;
+  alt: string;
+  glowCenterY: string;
+  glowColor: string;
+  hotColor: string;
+}
+
+function resolveNamHardwareVisual(modelPath: string | null, modelName: string): NamHardwareVisualMeta {
+  const key = `${modelPath ?? ''} ${modelName}`.toLowerCase();
+  if (key.includes('ep_preamp') || key.includes('ep-3') || key.includes('tape') || key.includes('fet')) {
+    return {
+      family: 'ep3Tape',
+      image: ep3TapeFaceplateImg,
+      badge: 'CLASS-A TAPE / FET',
+      alt: 'EP-3 類比磁帶與 A 類 FET 前級面板',
+      glowCenterY: '66%',
+      glowColor: 'rgba(245, 168, 56, 0.42)',
+      hotColor: 'rgba(251, 146, 60, 0.62)',
+    };
+  }
+  if (key.includes('headphone') || key.includes('el34') || key.includes('suhr') || key.includes('耳擴')) {
+    return {
+      family: 'headphoneTube',
+      image: tubeHeadphoneFaceplateImg,
+      badge: 'TUBE HEADPHONE AMP',
+      alt: '變壓器真空管耳擴面板',
+      glowCenterY: '42%',
+      glowColor: 'rgba(245, 158, 11, 0.48)',
+      hotColor: 'rgba(249, 115, 22, 0.68)',
+    };
+  }
+  if (key.includes('twinverb') || key.includes('deluxe') || key.includes('fender') || key.includes('tone3000')) {
+    return {
+      family: 'americanTube',
+      image: americanAmpFaceplateImg,
+      badge: 'VINTAGE 12AX7 TWIN',
+      alt: '經典美式雙 12AX7 真空管與寶石燈面板',
+      glowCenterY: '56%',
+      glowColor: 'rgba(251, 191, 36, 0.46)',
+      hotColor: 'rgba(245, 158, 11, 0.66)',
+    };
+  }
+  if (key.includes('el84') || !modelPath || modelPath.startsWith('builtin://')) {
+    return {
+      family: 'el84Tube',
+      image: tubeFaceplateImg,
+      badge: 'EL84 POWER TUBE',
+      alt: 'EL84 真空管後級面板',
+      glowCenterY: '44%',
+      glowColor: 'rgba(245, 158, 11, 0.48)',
+      hotColor: 'rgba(249, 115, 22, 0.70)',
+    };
+  }
+  return {
+    family: 'custom',
+    image: americanAmpFaceplateImg,
+    badge: 'CUSTOM NEURAL AMP',
+    alt: '外部自訂 NAM 類比硬體面板',
+    glowCenterY: '56%',
+    glowColor: 'rgba(56, 189, 248, 0.34)',
+    hotColor: 'rgba(245, 158, 11, 0.56)',
+  };
+}
 
 export function NamTubeVisualEditor({
   kind,
@@ -719,30 +791,155 @@ export function NamTubeVisualEditor({
   onChange: (next: Extract<DspNode['kind'], { type: 'namModel' }>) => void;
   onBrowseLocalNam: () => void;
 }) {
-  const warmth = nodeEnabled
-    ? Math.max(0.65, Math.min(1.28, 0.85 + (kind.inputDriveDb / 24) * 0.35 + kind.wetDry * 0.15))
-    : 0.38;
+  const hw = resolveNamHardwareVisual(kind.modelPath, kind.modelName);
+
+  // Real-time input signal energy fed into the NAM stage (combining live peak + Drive knob)
+  const rawInputDb = Math.max(telemetry.inputPeakLDb, telemetry.inputPeakRDb);
+  const hasLiveSignal = nodeEnabled && rawInputDb > -65;
+  const drivenDb = hasLiveSignal ? rawInputDb + kind.inputDriveDb * 0.65 : -96;
+  const signalEnergy = hasLiveSignal
+    ? Math.max(0, Math.min(1, (drivenDb + 52) / 48))
+    : 0;
+
+  // Dynamic filament/bias lighting calibrated to real signal level & Drive knob
+  const baseWarmth = nodeEnabled
+    ? 0.84 + Math.max(-0.12, Math.min(0.18, (kind.inputDriveDb / 24) * 0.22)) + kind.wetDry * 0.08
+    : 0.4;
+  const liveBrightness = nodeEnabled ? baseWarmth + signalEnergy * 0.36 : 0.4;
+  const liveSaturate = nodeEnabled ? 0.96 + signalEnergy * 0.38 : 0.24;
+  const liveContrast = nodeEnabled ? 1.0 + signalEnergy * 0.1 : 0.92;
+  const glowOpacity = nodeEnabled ? 0.16 + signalEnergy * 0.72 : 0;
+  const glowScale = 0.88 + signalEnergy * 0.28;
+  const isHot = signalEnergy >= 0.72;
+  const activeSegments = nodeEnabled ? Math.round(signalEnergy * 12) : 0;
+
+  const zoneLabel = !nodeEnabled
+    ? 'STANDBY'
+    : !hasLiveSignal
+      ? 'PRE-HEATED'
+      : isHot
+        ? 'RICH HARMONICS'
+        : signalEnergy > 0.3
+          ? 'SWEET SPOT'
+          : 'LOW SIGNAL';
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[205px_1fr] gap-5 items-start">
-      {/* Left: Matte Vacuum Tube Studio Faceplate */}
-      <div className="bg-[#0d0f12] rounded-md border border-[#f59e0b]/35 p-3 flex flex-col items-center gap-2">
-        <div className="w-44 h-44 rounded overflow-hidden bg-[#0d0f12] flex items-center justify-center">
+    <div className="grid grid-cols-1 lg:grid-cols-[224px_1fr] gap-5 items-start">
+      {/* Left: Signal-Reactive Multi-Hardware Studio Faceplate */}
+      <div
+        className="bg-[#0d0f12] rounded-md border p-3 flex flex-col items-center gap-2.5 transition-colors duration-150"
+        style={{
+          borderColor: !nodeEnabled
+            ? 'rgba(236, 239, 244, 0.10)'
+            : isHot
+              ? 'rgba(249, 115, 22, 0.68)'
+              : `rgba(245, 158, 11, ${(0.28 + signalEnergy * 0.38).toFixed(2)})`,
+        }}
+      >
+        <div className="w-full flex items-center justify-between text-[10px] font-mono-num">
+          <span className="text-[#a0a8b4] tracking-wider">{hw.badge}</span>
+          <span
+            className={`px-1.5 py-0.5 rounded ${
+              !nodeEnabled
+                ? 'bg-[#171a1f] text-[#737c8a]'
+                : isHot
+                  ? 'bg-[#f97316]/20 text-[#fb923c]'
+                  : hasLiveSignal
+                    ? 'bg-[#f59e0b]/15 text-[#f59e0b]'
+                    : 'bg-[#171a1f] text-[#a0a8b4]'
+            }`}
+          >
+            {zoneLabel}
+          </span>
+        </div>
+
+        {/* Square Hardware Visual Frame with Smooth Model Cross-fade & Signal Bloom */}
+        <div className="relative w-48 h-48 rounded overflow-hidden bg-[#0d0f12] flex items-center justify-center">
           <img
-            src={tubeFaceplateImg}
-            alt="真空管前級視覺指示"
-            className="w-full h-full object-contain transition-[filter] duration-200"
+            key={hw.image}
+            src={hw.image}
+            alt={hw.alt}
+            className="w-full h-full object-contain transition-[filter,transform] duration-100 ease-out select-none"
             style={{
-              filter: `brightness(${warmth.toFixed(2)}) saturate(${(nodeEnabled ? 1.05 : 0.35).toFixed(2)})`,
+              filter: `brightness(${liveBrightness.toFixed(2)}) saturate(${liveSaturate.toFixed(2)}) contrast(${liveContrast.toFixed(2)})`,
+              transform: `scale(${(1 + signalEnergy * 0.018).toFixed(3)})`,
             }}
           />
+
+          {/* Physically Positioned Filament / Bias Optical Glow Overlay */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 transition-opacity duration-75 ease-out"
+            style={{
+              opacity: glowOpacity,
+              mixBlendMode: 'screen',
+              background: `radial-gradient(circle at 50% ${hw.glowCenterY}, ${
+                isHot ? hw.hotColor : hw.glowColor
+              } 0%, rgba(245, 158, 11, 0.14) 36%, rgba(13, 15, 18, 0) 70%)`,
+              transform: `scale(${glowScale.toFixed(3)})`,
+            }}
+          />
+
+          {/* Subtle Hardware-Specific Transport / Filament Activity Pill */}
+          {hw.family === 'ep3Tape' && (
+            <div className="pointer-events-none absolute bottom-1.5 right-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0d0f12]/80 border border-[rgba(236,239,244,0.12)] text-[10px] font-mono-num text-[#f59e0b]">
+              <Disc3
+                className={`w-3 h-3 ${hasLiveSignal ? 'animate-spin' : ''}`}
+                style={{ animationDuration: `${(2.8 - signalEnergy * 1.4).toFixed(2)}s` }}
+              />
+              <span>{hasLiveSignal ? 'TAPE RUN' : 'STOP'}</span>
+            </div>
+          )}
         </div>
-        <div className="text-xs font-mono-num text-[#f59e0b] flex items-center gap-1.5">
-          <Flame className="w-3.5 h-3.5" />
-          <span>{nodeEnabled ? 'TUBE ACTIVE' : 'TUBE STANDBY'}</span>
+
+        {/* Live 12-Segment Signal Input Drive & Harmonic Heat Bar */}
+        <div className="w-full space-y-1">
+          <div className="flex items-center justify-between text-[10px] font-mono-num">
+            <span className="text-[#737c8a] flex items-center gap-1">
+              <Flame
+                className={`w-3 h-3 ${
+                  !nodeEnabled
+                    ? 'text-[#737c8a]'
+                    : isHot
+                      ? 'text-[#fb923c]'
+                      : 'text-[#f59e0b]'
+                }`}
+              />
+              輸入推動熱度
+            </span>
+            <span className="text-[#eceff4]">
+              {hasLiveSignal ? `${rawInputDb.toFixed(1)} dBFS` : '-∞ dBFS'}
+            </span>
+          </div>
+          <div className="grid grid-cols-12 gap-0.5 h-2">
+            {Array.from({ length: 12 }).map((_, i) => {
+              const lit = i < activeSegments;
+              const segColor =
+                i >= 10
+                  ? lit
+                    ? 'bg-[#ef4444]'
+                    : 'bg-[#1f242c]'
+                  : i >= 7
+                    ? lit
+                      ? 'bg-[#f97316]'
+                      : 'bg-[#1f242c]'
+                    : lit
+                      ? 'bg-[#f59e0b]'
+                      : 'bg-[#1f242c]';
+              return (
+                <div
+                  key={i}
+                  className={`rounded-[1px] transition-colors duration-75 ${segColor}`}
+                />
+              );
+            })}
+          </div>
         </div>
+
         <div className="text-[11px] text-center text-[#a0a8b4] leading-snug">
-          {nodeEnabled ? '點選上方「運作中」可隨時切回純淨模式' : '目前待機不吃 CPU；點上方「已停用」即刻點燈'}
+          {nodeEnabled
+            ? '燈絲與背光隨輸入訊號即時反應；點上方「運作中」可切回純淨'
+            : '目前待機不吃 CPU；點上方「已停用」即刻點燈'}
         </div>
       </div>
 
@@ -774,7 +971,9 @@ export function NamTubeVisualEditor({
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-[#eceff4] flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-[#f59e0b]" />
-            <span>內建 6 組開源社群真實硬體採樣（前 4 組為桌面監聽推薦：無箱體全頻寬、超低 CPU）</span>
+            <span>
+              內建 {bundledModels.length} 組開源社群真實硬體採樣（含桌面喇叭與耳機專用全頻寬模型）
+            </span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
