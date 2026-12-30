@@ -2,6 +2,16 @@
 
 本檔案遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 並配合 `docs/roadmap.md` 的階段版本號。
 
+## [1.1.8] - 2026-12-30
+
+### Added
+- **附加工具：無線 IEM / 線材電氣迴路比對校正**（`core/src/loopback.rs`、`audio/src/measurement.rs`、`LoopbackCalibrationView`、`LoopbackChartCanvas`）：
+  - 透過音效卡電氣迴路（方法 A，免人工耳與麥克風，強制不套用麥克風 `.cal` 檔）比對「有線直連」與「無線 IEM 發射／接收器」的頻響差異，自動計算 64-bit 反相補償 EQ 與選用最小相位 FIR 殘差修整，並可一鍵建立含 Auto-Headroom 與切換音量保護的耳機群組 Profile。
+  - **粉紅噪音 Welch 抗漂移頻譜平均模式（預設推薦無線 IEM）**：使用 8192-point 50% 重疊 Hann 窗功率譜比值（$\sqrt{P_{yy}/P_{xx}}$），完全免疫平價數位 UHF/2.4G 無線晶振時鐘飄移與中途封包滑動（Packet Slip），拉長量測秒數（4–10 秒）曲線只會更平滑精準。
+  - **強化 ESS 掃頻模式**：支援 32-bit / 16-bit / 32f 輸入擷取、電氣迴路專用短視窗（濾除多餘射頻底噪）、自動偵測 UHF 高低頻滾降懸崖避免拉爆底噪，並加入無線封包滑動次峰比失鎖警告與輸入電平削波燈號。
+- **新增 3 組專為耳機／IEM 實測精選之全頻寬開源 `.nam` 模型（共 9 組）**：收錄並通過實機 `-1 dBFS` 高傳真防破音自動校準（THD ≤ 2.15%、零削波）的 `EP-3 純淨 A 類 FET 前級`、`EP-3 復古雙補強前級（Bright+Bass）` 與 `EL34 / 12AX7 真空管耳擴風格（Bugera 333 Clean）`。
+- **NAM 面板多款硬體圖自動切換與即時訊號驅動特效**（`VisualDspInspectors`）：為 4 類硬體（EL84 後級、EP-3 盤帶／FET 前級、EL34 變壓器管耳擴、經典美式 12AX7 雙管）配置同風格消光炭灰實拍面板圖；燈絲／磁頭光暈、盤帶運轉與 12 段推動熱度表改由經過前級與 Auto-Headroom 後真正進入 NAM 節點的即時電平（`telemetry.nodePeaks`）平滑驅動，並重新校準錄音室甜蜜區（`-32 ～ -6 dBFS` 為 `SWEET`、`≥ -6 dBFS` 為 `RICH`）與鎖定單行零跳動排版（CLS = 0）。
+
 ## [1.1.7] - 2026-12-29
 
 ### Added
