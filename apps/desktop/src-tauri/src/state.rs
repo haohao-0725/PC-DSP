@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use pcdsp_audio::generator::GeneratorConfig;
-use pcdsp_audio::measurement::MeasurementCaptureResult;
+use pcdsp_audio::measurement::{LoopbackCaptureResult, MeasurementCaptureResult};
 use pcdsp_audio::routing::LiveRoutingEngine;
 use pcdsp_core::codec::MicCalibration;
 use pcdsp_core::model::Profile;
@@ -19,6 +19,8 @@ pub struct AppStateInner {
     pub generator: GeneratorConfig,
     pub active_mic_cal: Option<MicCalibration>,
     pub last_before_capture: Option<MeasurementCaptureResult>,
+    pub last_loopback_ref: Option<LoopbackCaptureResult>,
+    pub last_loopback_dut: Option<LoopbackCaptureResult>,
     pub sync_revision: u64,
     pub last_guard_decision: Option<SwitchGuardDecision>,
 }
@@ -63,6 +65,8 @@ impl AppState {
             generator: GeneratorConfig::default(),
             active_mic_cal,
             last_before_capture: None,
+            last_loopback_ref: None,
+            last_loopback_dut: None,
             sync_revision: 0,
             last_guard_decision: None,
         };

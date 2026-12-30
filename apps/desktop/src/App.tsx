@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Cpu,
   GitBranch,
+  Headphones,
   Monitor,
   Radio,
   RefreshCw,
@@ -33,10 +34,11 @@ import { VolumeGuardBanner } from './components/VolumeGuardBanner';
 import { MeterRack } from './components/MeterRack';
 import { UnifiedStudioView } from './components/UnifiedStudioView';
 import { CalibrationWizardView } from './components/CalibrationWizardView';
+import { LoopbackCalibrationView } from './components/LoopbackCalibrationView';
 import { PaMatrixView } from './components/PaMatrixView';
 import { ProfileManagerModal } from './components/ProfileManagerModal';
 
-type NavTab = 'studio' | 'calibrate' | 'deviceTest' | 'pa';
+type NavTab = 'studio' | 'calibrate' | 'deviceTest' | 'loopback' | 'pa';
 
 const UI_SCALE_OPTIONS = [
   { value: 1.0, label: '100%' },
@@ -898,20 +900,37 @@ export default function App() {
               )}
             </div>
 
-            {/* Discreet tucked-away Advanced PA entry */}
-            <button
-              type="button"
-              onClick={() => setActiveTab('pa')}
-              className={`w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] transition-colors cursor-pointer ${
-                activeTab === 'pa'
-                  ? 'bg-[#20242b] text-[#38bdf8]'
-                  : 'text-[#737c8a] hover:text-[#a0a8b4] hover:bg-[#171a1f]'
-              }`}
-              title="展開 PA 現場多匯流排調校模式"
-            >
-              <Radio className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
-              <span>進階：PA 調校</span>
-            </button>
+            {/* Discreet tucked-away Additional Tools & Advanced PA entries */}
+            <div className="pt-1.5 border-t border-[rgba(236,239,244,0.06)] space-y-1">
+              <div className="px-2 text-[10px] tracking-wider text-[#737c8a]">附加工具</div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('loopback')}
+                className={`w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] transition-colors cursor-pointer ${
+                  activeTab === 'loopback'
+                    ? 'bg-[#20242b] text-[#38bdf8] border border-[#38bdf8]/35'
+                    : 'text-[#a0a8b4] hover:text-[#eceff4] hover:bg-[#171a1f] border border-transparent'
+                }`}
+                title="以電氣迴路比對無線 IEM / 線材並還原有線聽感"
+              >
+                <Headphones className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                <span className="truncate">無線 IEM 比對</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('pa')}
+                className={`w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] transition-colors cursor-pointer ${
+                  activeTab === 'pa'
+                    ? 'bg-[#20242b] text-[#38bdf8] border border-[#38bdf8]/35'
+                    : 'text-[#737c8a] hover:text-[#a0a8b4] hover:bg-[#171a1f] border border-transparent'
+                }`}
+                title="展開 PA 現場多匯流排調校模式"
+              >
+                <Radio className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
+                <span>進階：PA 調校</span>
+              </button>
+            </div>
           </div>
         </nav>
 
@@ -1390,6 +1409,32 @@ export default function App() {
                 </section>
               </div>
             </div>
+          )}
+
+          {activeTab === 'loopback' && (
+            <LoopbackCalibrationView
+              inventory={inventory}
+              sampleRateHz={routingStatus.sampleRateHz}
+              onProfileCreated={(created, decision) => {
+                setUndoStack([]);
+                setRedoStack([]);
+                setGuardDecision(decision.triggered ? decision : null);
+                setBoot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        workspace: {
+                          ...prev.workspace,
+                          activeProfileId: created.id,
+                          profiles: [...prev.workspace.profiles, created],
+                        },
+                      }
+                    : prev,
+                );
+                void refreshAnalysis(created, routingStatus?.sampleRateHz);
+              }}
+              onStatusMessage={(msg) => setStatusMessage(msg)}
+            />
           )}
 
           {activeTab === 'pa' && (

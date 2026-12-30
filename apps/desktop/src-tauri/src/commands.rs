@@ -5,7 +5,9 @@ use pcdsp_audio::{
     devices::{list_audio_inventory, AudioInventory},
     generator::GeneratorConfig,
     measurement::{
-        apply_autoeq_and_verify, run_dual_fft_snapshot, run_ess_capture, CalibrationVerifyPayload,
+        apply_autoeq_and_verify, run_dual_fft_snapshot, run_electrical_loopback_capture,
+        run_ess_capture, verify_loopback_compensation, CalibrationVerifyPayload,
+        LoopbackCaptureRequest, LoopbackCaptureResult, LoopbackCaptureRole, LoopbackVerifyResult,
         MeasurementCaptureResult, SweepCaptureRequest,
     },
     meter::TelemetrySnapshot,
@@ -20,9 +22,13 @@ use pcdsp_core::{
     acoustic::{smooth_frequency_response, FrequencyResponse, SmoothingMode, TransferFunctionResult},
     autoeq::{compute_autoeq, AutoEqConfig, AutoEqResult},
     codec::{export_generic_filter_txt, parse_generic_filter_txt, MicCalibration},
-    filter::{eval_chain_curves, ChannelMask},
+    filter::{eval_chain_curves, ChannelMask, PeqBand},
     log_freq_grid,
-    model::{NodeKind, OutputGroup, PhysicalWarning, Profile},
+    loopback::{
+        compute_loopback_autoeq, compute_loopback_differential, LoopbackAutoEqConfig,
+        LoopbackDiffResult,
+    },
+    model::{CalibrationSummary, NodeKind, OutputGroup, PhysicalWarning, Profile},
     safety::SwitchGuardDecision,
 };
 use serde::{Deserialize, Serialize};
@@ -978,6 +984,247 @@ pub async fn scan_external_plugins() -> PluginScanReport {
         scanned_paths: Vec::new(),
         failed_files: vec!["外掛掃描背景執行緒異常終止".to_string()],
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackCaptureEnvelope {
+    pub capture: LoopbackCaptureResult,
+    pub diff: Option<LoopbackDiffResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackCalibrationOutput {
+    pub diff: LoopbackDiffResult,
+    pub autoeq: AutoEqResult,
+}
+
+#[tauri::command]
+pub async fn run_loopback_capture(
+    role: LoopbackCaptureRole,
+    request: LoopbackCaptureRequest,
+    state: State<'_, AppState>,
+) -> Result<LoopbackCaptureEnvelope, String> {
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Pause live routing during real hardware full-duplex loopback sweeps so desktop playback
+        // never mixes into the cable/wireless transceiver capture.
+        let paused_routing = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            if !request.use_simulated_wireless && g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            }
+        };
+
+        let capture_res =
+            run_electrical_loopback_capture(role, &request, None).map_err(|e| e.to_string());
+
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        if let Some(cfg) = paused_routing {
+            let active = g.active_profile();
+            let _ = g.engine.start(cfg, &active);
+        }
+
+        let capture = capture_res?;
+        match role {
+            LoopbackCaptureRole::Reference => g.last_loopback_ref = Some(capture.clone()),
+            LoopbackCaptureRole::Dut => g.last_loopback_dut = Some(capture.clone()),
+        }
+
+        let diff = match (&g.last_loopback_ref, &g.last_loopback_dut) {
+            (Some(r), Some(d)) => compute_loopback_differential(
+                &r.raw_fr,
+                r.arrival_ms,
+                &d.raw_fr,
+                d.arrival_ms,
+                request.sample_rate_hz.clamp(44_100, 192_000) as f64,
+                SmoothingMode::Octave1_12,
+            )
+            .ok(),
+            _ => None,
+        };
+
+        Ok(LoopbackCaptureEnvelope { capture, diff })
+    })
+    .await
+    .map_err(|e| format!("電氣迴路掃頻任務中斷：{e}"))?
+}
+
+#[tauri::command]
+pub fn compute_loopback_calibration(
+    config: LoopbackAutoEqConfig,
+    state: State<'_, AppState>,
+) -> Result<LoopbackCalibrationOutput, String> {
+    let (ref_cap, dut_cap) = {
+        let g = state.0.lock().map_err(|e| e.to_string())?;
+        let r = g
+            .last_loopback_ref
+            .clone()
+            .ok_or_else(|| "請先完成步驟 1「有線基準」掃頻".to_string())?;
+        let d = g
+            .last_loopback_dut
+            .clone()
+            .ok_or_else(|| "請先完成步驟 2「無線 IEM / 待測線材」掃頻".to_string())?;
+        (r, d)
+    };
+
+    let diff = compute_loopback_differential(
+        &ref_cap.raw_fr,
+        ref_cap.arrival_ms,
+        &dut_cap.raw_fr,
+        dut_cap.arrival_ms,
+        config.sample_rate_hz.clamp(44_100.0, 192_000.0),
+        SmoothingMode::Octave1_12,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let autoeq = compute_loopback_autoeq(&diff, &config).map_err(|e| e.to_string())?;
+    Ok(LoopbackCalibrationOutput { diff, autoeq })
+}
+
+#[tauri::command]
+pub async fn verify_loopback_calibration(
+    bands: Vec<PeqBand>,
+    fir_taps: Option<Vec<f64>>,
+    request: LoopbackCaptureRequest,
+    min_freq_hz: f64,
+    max_freq_hz: f64,
+    state: State<'_, AppState>,
+) -> Result<LoopbackVerifyResult, String> {
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (ref_cap, dut_cap, paused_routing) = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            let r = g
+                .last_loopback_ref
+                .clone()
+                .ok_or_else(|| "找不到有線基準掃頻，請先執行步驟 1".to_string())?;
+            let d = g
+                .last_loopback_dut
+                .clone()
+                .ok_or_else(|| "找不到無線待測掃頻，請先執行步驟 2".to_string())?;
+            let paused = if !request.use_simulated_wireless && g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            };
+            (r, d, paused)
+        };
+
+        let fs = request.sample_rate_hz.clamp(44_100, 192_000) as f64;
+        let before_diff = compute_loopback_differential(
+            &ref_cap.raw_fr,
+            ref_cap.arrival_ms,
+            &dut_cap.raw_fr,
+            dut_cap.arrival_ms,
+            fs,
+            SmoothingMode::Octave1_12,
+        )
+        .map_err(|e| e.to_string());
+
+        let verify_res = match before_diff {
+            Ok(diff) => verify_loopback_compensation(
+                &ref_cap,
+                &diff,
+                &bands,
+                fir_taps.as_deref(),
+                &request,
+                min_freq_hz,
+                max_freq_hz,
+            )
+            .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        };
+
+        if let Some(cfg) = paused_routing {
+            if let Ok(mut g) = st.lock() {
+                let active = g.active_profile();
+                let _ = g.engine.start(cfg, &active);
+            }
+        }
+        verify_res
+    })
+    .await
+    .map_err(|e| format!("無線迴路驗證任務中斷：{e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn save_loopback_profile(
+    name: String,
+    bands: Vec<PeqBand>,
+    fir_taps: Option<Vec<f64>>,
+    rmse_before_db: f64,
+    rmse_after_db: f64,
+    max_dev_after_db: f64,
+    verified: bool,
+    state: State<'_, AppState>,
+) -> Result<ProfileMutationResponse, String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("預設名稱不能為空".to_string());
+    }
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        let prev = g.active_profile();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+
+        let mut final_name = trimmed;
+        if g.workspace.profiles.iter().any(|p| p.name == final_name) {
+            final_name = format!("{final_name} ({})", (stamp % 100));
+        }
+
+        let summary = CalibrationSummary {
+            measured_at: "Loopback A/B".to_string(),
+            mic_name: "電氣迴路 A/B（無線 IEM 對齊有線基準）".to_string(),
+            mic_cal_file: None,
+            rmse_before_db,
+            rmse_after_db,
+            max_dev_after_db,
+            verified_by_resweep: verified,
+        };
+
+        let profile = Profile::factory_wireless_iem_calibrated(
+            format!("iem-loopback-{stamp}"),
+            final_name,
+            bands,
+            fir_taps,
+            summary,
+        );
+        profile
+            .graph
+            .validate_and_toposort()
+            .map_err(|e| format!("建立無線 IEM 設定檔失敗：{e}"))?;
+
+        let guard_decision = g
+            .engine
+            .swap_profile(&prev, &profile)
+            .map_err(|e| e.to_string())?;
+        g.workspace.profiles.push(profile.clone());
+        g.workspace.active_profile_id = profile.id.clone();
+        g.last_guard_decision = Some(guard_decision.clone());
+        g.last_before_capture = None;
+        save_workspace(&g.workspace)?;
+        g.sync_active_profile_file();
+
+        Ok(ProfileMutationResponse {
+            profile,
+            guard_decision,
+        })
+    })
+    .await
+    .map_err(|e| format!("建立無線 IEM 設定檔任務中斷：{e}"))?
 }
 
 #[tauri::command]

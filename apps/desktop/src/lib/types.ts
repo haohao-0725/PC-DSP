@@ -513,3 +513,75 @@ export interface PluginScanReport {
   scannedPaths: string[];
   failedFiles: string[];
 }
+
+export type LoopbackCaptureRole = 'reference' | 'dut';
+
+export interface LoopbackCaptureRequest {
+  inputDeviceName: string | null;
+  inputChannelIndex: number;
+  outputDeviceName: string | null;
+  outputChannelStart: number;
+  sweepChannel: GeneratorChannel;
+  sampleRateHz: number;
+  levelDbfs: number;
+  durationS: number;
+  useSimulatedWireless: boolean;
+}
+
+export interface LoopbackCaptureResult {
+  role: LoopbackCaptureRole;
+  rawFr: FrequencyResponse;
+  smoothedFr: FrequencyResponse;
+  arrivalMs: number;
+  snrDb: number;
+  inputPeakDbfs: number;
+  inputClipped: boolean;
+  inputTooQuiet: boolean;
+  thdAt1kPct: number;
+  simulated: boolean;
+}
+
+export interface LoopbackDiffResult {
+  freqsHz: number[];
+  referenceDb: number[];
+  dutDb: number[];
+  deltaDb: number[];
+  recommendedMinHz: number;
+  recommendedMaxHz: number;
+  extraLatencyMs: number;
+  levelOffsetDb: number;
+  rmseDiffDb: number;
+  maxPositiveDevDb: number;
+  maxNegativeDevDb: number;
+  advisories: PhysicalWarning[];
+}
+
+export interface LoopbackCaptureEnvelope {
+  capture: LoopbackCaptureResult;
+  diff: LoopbackDiffResult | null;
+}
+
+export interface LoopbackAutoEqConfig {
+  sampleRateHz: number;
+  maxBands: number;
+  minFreqHz: number;
+  maxFreqHz: number;
+  maxBoostDb: number;
+  maxQ: number;
+  allowHighBoost: boolean;
+  generateFir: boolean;
+  firTaps: number;
+}
+
+export interface LoopbackCalibrationOutput {
+  diff: LoopbackDiffResult;
+  autoeq: AutoEqResult;
+}
+
+export interface LoopbackVerifyResult {
+  afterCapture: LoopbackCaptureResult;
+  afterDiff: LoopbackDiffResult;
+  rmseBeforeDb: number;
+  rmseAfterDb: number;
+  maxDevAfterDb: number;
+}

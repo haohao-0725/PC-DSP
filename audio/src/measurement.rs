@@ -12,8 +12,10 @@ use pcdsp_core::{
     },
     autoeq::{compute_autoeq, AutoEqConfig, AutoEqResult},
     codec::MicCalibration,
-    filter::ChannelMask,
-    model::{NodeKind, Profile},
+    filter::{design_filter, BiquadState, BiquadTopology, ChannelMask, FilterType, PeqBand},
+    linear_to_db,
+    loopback::{compute_loopback_differential, LoopbackDiffResult},
+    model::{CalibrationSummary, NodeKind, Profile},
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
@@ -496,9 +498,20 @@ fn capture_hardware_full_duplex(
             |_| {},
             None,
         ),
+        SampleFormat::I32 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[i32], _| {
+                let inv = 1.0 / 2_147_483_648.0_f64;
+                for frame in data.chunks(in_ch.max(1)) {
+                    let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
+                }
+            },
+            |_| {},
+            None,
+        ),
         _ => {
             return Err(AudioError::Measurement(
-                "麥克風取樣格式不支援（需 f32 或 i16）".to_string(),
+                "輸入裝置取樣格式不支援（需 f32 / i16 / i32）".to_string(),
             ));
         }
     }
@@ -601,9 +614,325 @@ fn capture_hardware_full_duplex(
     Ok(out)
 }
 
+/// Which leg of an A/B electrical loopback comparison is being captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoopbackCaptureRole {
+    /// Baseline direct wired cable loopback (e.g., EVO 4 Out -> EVO 4 In).
+    Reference,
+    /// Device under test (e.g., EVO 4 Out -> Wireless IEM TX -> RX -> EVO 4 In).
+    Dut,
+}
+
+/// Request payload for capturing an electrical loopback sweep (no mic calibration applied).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackCaptureRequest {
+    pub input_device_name: Option<String>,
+    pub input_channel_index: usize,
+    pub output_device_name: Option<String>,
+    pub output_channel_start: usize,
+    pub sweep_channel: GeneratorChannel,
+    pub sample_rate_hz: u32,
+    pub level_dbfs: f64,
+    pub duration_s: f64,
+    /// Deterministic dry-run simulator modeling a budget UHF stereo IEM transceiver vs. direct wire.
+    pub use_simulated_wireless: bool,
+}
+
+/// Electrical loopback capture result with input-gain clipping diagnostics and arrival timing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackCaptureResult {
+    pub role: LoopbackCaptureRole,
+    pub raw_fr: FrequencyResponse,
+    pub smoothed_fr: FrequencyResponse,
+    pub arrival_ms: f64,
+    pub snr_db: f64,
+    pub input_peak_dbfs: f64,
+    pub input_clipped: bool,
+    pub input_too_quiet: bool,
+    pub thd_at_1k_pct: f64,
+    pub simulated: bool,
+}
+
+/// Result of verifying a loopback compensation EQ on the DUT chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackVerifyResult {
+    pub after_capture: LoopbackCaptureResult,
+    pub after_diff: LoopbackDiffResult,
+    pub rmse_before_db: f64,
+    pub rmse_after_db: f64,
+    pub max_dev_after_db: f64,
+}
+
+/// Deterministic simulator of a direct cable vs. a typical budget UHF stereo wireless IEM link
+/// (coupling HPF below ~55 Hz, mild mid-bass scoop, upper-mid pre-emphasis error, 15.5 kHz MPX LPF,
+/// and ~1.8 ms RF processing latency).
+fn simulate_electrical_chain(input: &[f64], fs: f64, is_wireless_dut: bool) -> Vec<f64> {
+    let base_delay = ((0.004 * fs).round() as usize).min(input.len() / 8);
+    if !is_wireless_dut {
+        // Direct wired reference: near-flat cable with 4 ms interface round-trip
+        let mut out = vec![0.0_f64; input.len()];
+        for i in base_delay..input.len() {
+            out[i] = input[i - base_delay] * 0.85;
+        }
+        return out;
+    }
+
+    let extra_delay = ((0.0018 * fs).round() as usize).min(input.len() / 8);
+    let total_delay = base_delay + extra_delay;
+
+    let filters = [
+        design_filter(FilterType::HighPass, 52.0, 0.0, 0.707, fs, BiquadTopology::StandardRbj),
+        design_filter(FilterType::Peaking, 220.0, -2.6, 1.0, fs, BiquadTopology::AnalogMatched),
+        design_filter(FilterType::Peaking, 2900.0, 3.6, 1.25, fs, BiquadTopology::AnalogMatched),
+        design_filter(FilterType::LowPass, 15_500.0, 0.0, 0.707, fs, BiquadTopology::StandardRbj),
+    ];
+    let coeffs: Vec<_> = filters.into_iter().filter_map(Result::ok).collect();
+    let mut states = vec![BiquadState::default(); coeffs.len()];
+
+    let gain = 0.65; // ~-3.7 dB realistic receiver output knob difference
+    let mut out = vec![0.0_f64; input.len()];
+    for i in total_delay..input.len() {
+        let mut x = input[i - total_delay] * gain;
+        for (c, st) in coeffs.iter().zip(states.iter_mut()) {
+            x = st.process(x, c);
+        }
+        out[i] = x;
+    }
+    out
+}
+
+/// Run an electrical loopback ESS sweep capture without applying any microphone calibration file.
+pub fn run_electrical_loopback_capture(
+    role: LoopbackCaptureRole,
+    req: &LoopbackCaptureRequest,
+    compensation_profile: Option<&Profile>,
+) -> Result<LoopbackCaptureResult, AudioError> {
+    let sr = req.sample_rate_hz.clamp(44_100, 192_000);
+    let fs = sr as f64;
+    let ess_cfg = EssConfig {
+        sample_rate_hz: sr,
+        start_hz: 20.0,
+        end_hz: (fs * 0.48).min(20_000.0),
+        duration_s: req.duration_s.clamp(1.0, 6.0),
+        level_dbfs: req.level_dbfs.clamp(-36.0, -3.0),
+        include_timing_chirp: false,
+    };
+    let ess = generate_ess_sweep(&ess_cfg)?;
+
+    let (play_l, play_r) = if let Some(prof) = compensation_profile {
+        let mut engine = DualSlotDspEngine::new(prof, fs, 512)?;
+        let (src_l, src_r) = route_sweep_channels(&ess.sweep, req.sweep_channel);
+        let mut out_l = vec![0.0_f64; src_l.len()];
+        let mut out_r = vec![0.0_f64; src_r.len()];
+        engine.process_block(&src_l, &src_r, &mut out_l, &mut out_r);
+        (out_l, out_r)
+    } else {
+        route_sweep_channels(&ess.sweep, req.sweep_channel)
+    };
+
+    let recorded = if req.use_simulated_wireless {
+        let mono: Vec<f64> = play_l
+            .iter()
+            .zip(play_r.iter())
+            .map(|(&l, &r)| {
+                if l.abs() > 1e-12 && r.abs() > 1e-12 {
+                    0.5 * (l + r)
+                } else {
+                    l + r
+                }
+            })
+            .collect();
+        simulate_electrical_chain(&mono, fs, role == LoopbackCaptureRole::Dut)
+    } else {
+        capture_hardware_full_duplex(
+            req.input_device_name.as_deref(),
+            req.input_channel_index,
+            req.output_device_name.as_deref(),
+            req.output_channel_start,
+            &play_l,
+            &play_r,
+            sr,
+        )?
+    };
+
+    let peak_lin = recorded
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let input_peak_dbfs = linear_to_db(peak_lin);
+    let input_clipped = input_peak_dbfs >= -0.5;
+    let input_too_quiet = input_peak_dbfs < -42.0;
+
+    let bundle = deconvolve_ess(&recorded, &ess)?;
+    // Pure electrical path has no acoustic room reflections -> no FDW truncation needed!
+    let raw_fr = analyze_impulse_response(&bundle.ir, None, None, 240)?;
+    let smoothed_fr = smooth_frequency_response(&raw_fr, SmoothingMode::Octave1_12);
+    let thd = extract_harmonic_distortion(&bundle, &ess)?;
+    let thd_at_1k_pct = thd
+        .freqs_hz
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - 1000.0).abs().total_cmp(&(*b - 1000.0).abs()))
+        .and_then(|(i, _)| thd.thd_percent.get(i).copied())
+        .unwrap_or(0.0);
+
+    Ok(LoopbackCaptureResult {
+        role,
+        raw_fr,
+        smoothed_fr,
+        arrival_ms: bundle.ir.arrival_ms,
+        snr_db: bundle.ir.snr_db,
+        input_peak_dbfs,
+        input_clipped,
+        input_too_quiet,
+        thd_at_1k_pct,
+        simulated: req.use_simulated_wireless,
+    })
+}
+
+/// Apply the candidate loopback compensation EQ temporarily, re-sweep the wireless DUT chain,
+/// and measure the verified post-EQ residual error relative to the wired reference.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_loopback_compensation(
+    ref_capture: &LoopbackCaptureResult,
+    before_diff: &LoopbackDiffResult,
+    bands: &[PeqBand],
+    fir_taps: Option<&[f64]>,
+    verify_req: &LoopbackCaptureRequest,
+    min_freq_hz: f64,
+    max_freq_hz: f64,
+) -> Result<LoopbackVerifyResult, AudioError> {
+    let temp_profile = Profile::factory_wireless_iem_calibrated(
+        "temp-loopback-verify",
+        "Loopback Verify",
+        bands.to_vec(),
+        fir_taps.map(|t| t.to_vec()),
+        CalibrationSummary {
+            measured_at: current_utc_date_iso(),
+            mic_name: "Electrical Loopback".to_string(),
+            mic_cal_file: None,
+            rmse_before_db: before_diff.rmse_diff_db,
+            rmse_after_db: 0.0,
+            max_dev_after_db: 0.0,
+            verified_by_resweep: false,
+        },
+    );
+
+    let after_capture = run_electrical_loopback_capture(
+        LoopbackCaptureRole::Dut,
+        verify_req,
+        Some(&temp_profile),
+    )?;
+    let fs = verify_req.sample_rate_hz.clamp(44_100, 192_000) as f64;
+    let after_diff = compute_loopback_differential(
+        &ref_capture.raw_fr,
+        ref_capture.arrival_ms,
+        &after_capture.raw_fr,
+        after_capture.arrival_ms,
+        fs,
+        SmoothingMode::Octave1_12,
+    )?;
+
+    let band_stats = |diff: &LoopbackDiffResult| -> (f64, f64) {
+        let mut sq = 0.0;
+        let mut max_dev = 0.0_f64;
+        let mut n = 0usize;
+        for (i, &f) in diff.freqs_hz.iter().enumerate() {
+            if f >= min_freq_hz && f <= max_freq_hz {
+                let d = diff.delta_db[i].abs();
+                sq += d * d;
+                max_dev = max_dev.max(d);
+                n += 1;
+            }
+        }
+        let rmse = if n > 0 { (sq / n as f64).sqrt() } else { 0.0 };
+        (rmse, max_dev)
+    };
+
+    let (rmse_before_db, _) = band_stats(before_diff);
+    let (rmse_after_db, max_dev_after_db) = band_stats(&after_diff);
+
+    Ok(LoopbackVerifyResult {
+        after_capture,
+        after_diff,
+        rmse_before_db,
+        rmse_after_db,
+        max_dev_after_db,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcdsp_core::loopback::{compute_loopback_autoeq, LoopbackAutoEqConfig};
+
+    #[test]
+    fn simulated_uhf_wireless_iem_loopback_calibration_converges() {
+        let req = LoopbackCaptureRequest {
+            input_device_name: None,
+            input_channel_index: 0,
+            output_device_name: None,
+            output_channel_start: 0,
+            sweep_channel: GeneratorChannel::Stereo,
+            sample_rate_hz: 48_000,
+            level_dbfs: -15.0,
+            duration_s: 1.5,
+            use_simulated_wireless: true,
+        };
+
+        let wired = run_electrical_loopback_capture(LoopbackCaptureRole::Reference, &req, None)
+            .expect("wired reference sweep");
+        let wireless = run_electrical_loopback_capture(LoopbackCaptureRole::Dut, &req, None)
+            .expect("wireless DUT sweep");
+
+        assert!(!wired.input_clipped && !wired.input_too_quiet);
+        assert!(!wireless.input_clipped && !wireless.input_too_quiet);
+
+        let diff = compute_loopback_differential(
+            &wired.raw_fr,
+            wired.arrival_ms,
+            &wireless.raw_fr,
+            wireless.arrival_ms,
+            48_000.0,
+            SmoothingMode::Octave1_12,
+        )
+        .expect("differential curve");
+
+        assert!(
+            diff.extra_latency_ms > 1.0 && diff.extra_latency_ms < 3.0,
+            "expected ~1.8 ms wireless latency delta, got {:.2} ms",
+            diff.extra_latency_ms
+        );
+
+        let cfg = LoopbackAutoEqConfig {
+            sample_rate_hz: 48_000.0,
+            min_freq_hz: diff.recommended_min_hz,
+            max_freq_hz: diff.recommended_max_hz,
+            ..Default::default()
+        };
+        let autoeq = compute_loopback_autoeq(&diff, &cfg).expect("loopback AutoEQ");
+
+        let verified = verify_loopback_compensation(
+            &wired,
+            &diff,
+            &autoeq.bands,
+            autoeq.fir_taps.as_deref(),
+            &req,
+            cfg.min_freq_hz,
+            cfg.max_freq_hz,
+        )
+        .expect("verified loopback re-sweep");
+
+        assert!(
+            verified.rmse_after_db < verified.rmse_before_db * 0.45,
+            "loopback verification RMSE should drop sharply: {:.2} -> {:.2} dB",
+            verified.rmse_before_db,
+            verified.rmse_after_db
+        );
+    }
 
     #[test]
     fn simulated_multipoint_capture_and_verify_converges_cleanly() {

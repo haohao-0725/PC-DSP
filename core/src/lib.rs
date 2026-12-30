@@ -6,6 +6,7 @@ pub mod autoeq;
 pub mod codec;
 pub mod error;
 pub mod filter;
+pub mod loopback;
 pub mod model;
 pub mod safety;
 
