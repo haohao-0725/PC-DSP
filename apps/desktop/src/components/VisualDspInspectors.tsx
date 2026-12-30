@@ -777,6 +777,8 @@ function resolveNamHardwareVisual(modelPath: string | null, modelName: string): 
 }
 
 export function NamTubeVisualEditor({
+  nodeId,
+  upstreamSources,
   kind,
   nodeEnabled,
   telemetry,
@@ -784,6 +786,8 @@ export function NamTubeVisualEditor({
   onChange,
   onBrowseLocalNam,
 }: {
+  nodeId: string;
+  upstreamSources: { nodeId: string; gainDb: number }[];
   kind: Extract<DspNode['kind'], { type: 'namModel' }>;
   nodeEnabled: boolean;
   telemetry: TelemetrySnapshot;
@@ -793,38 +797,77 @@ export function NamTubeVisualEditor({
 }) {
   const hw = resolveNamHardwareVisual(kind.modelPath, kind.modelName);
 
-  // Real-time input signal energy fed into the NAM stage (combining live peak + Drive knob)
-  const rawInputDb = Math.max(telemetry.inputPeakLDb, telemetry.inputPeakRDb);
-  const hasLiveSignal = nodeEnabled && rawInputDb > -65;
-  const drivenDb = hasLiveSignal ? rawInputDb + kind.inputDriveDb * 0.65 : -96;
+  // Measure the TRUE post-Preamp / post-Auto-Headroom / post-EQ signal level actually entering
+  // this NAM node (summing incoming upstream node peaks + edge gains), so turning Preamp down
+  // immediately moves the tube glow and drive meter cleanly into the Sweet Spot!
+  let stageInDb = -120;
+  let foundUpstream = false;
+  if (upstreamSources.length > 0 && telemetry.nodePeaks.length > 0) {
+    let linSum = 0;
+    for (const src of upstreamSources) {
+      const np = telemetry.nodePeaks.find((p) => p.id === src.nodeId);
+      if (np) {
+        foundUpstream = true;
+        const db = np.peakDb + src.gainDb;
+        if (db > -115) {
+          linSum += Math.pow(10, db / 20);
+        }
+      }
+    }
+    if (foundUpstream) {
+      stageInDb = linSum > 1e-6 ? 20 * Math.log10(linSum) : -120;
+    }
+  }
+  if (!foundUpstream) {
+    const selfPeak = telemetry.nodePeaks.find((p) => p.id === nodeId);
+    if (selfPeak) {
+      stageInDb = selfPeak.peakDb - kind.outputTrimDb;
+    } else {
+      stageInDb = Math.max(telemetry.inputPeakLDb, telemetry.inputPeakRDb) + telemetry.autoHeadroomDb;
+    }
+  }
+
+  // Smooth analog filament ballistics (fast attack, natural warm decay) to prevent jitter
+  const smoothDbRef = useRef<number>(-96);
+  const rawDrivenDb = nodeEnabled && stageInDb > -75 ? stageInDb + kind.inputDriveDb : -96;
+  const prevSmoothed = smoothDbRef.current;
+  const alpha = rawDrivenDb > prevSmoothed ? 0.55 : 0.24;
+  const smoothedDrivenDb =
+    !nodeEnabled || (rawDrivenDb <= -95 && prevSmoothed <= -90)
+      ? -96
+      : prevSmoothed + (rawDrivenDb - prevSmoothed) * alpha;
+  smoothDbRef.current = smoothedDrivenDb;
+
+  const hasLiveSignal = nodeEnabled && smoothedDrivenDb > -65;
+  // Studio-calibrated meter scale: -48 dBFS -> 0.0, -18 dBFS -> 0.58 (Sweet Spot), -6 dBFS -> 0.81 (Rich/Hot), +4 dBFS -> 1.0
   const signalEnergy = hasLiveSignal
-    ? Math.max(0, Math.min(1, (drivenDb + 52) / 48))
+    ? Math.max(0, Math.min(1, (smoothedDrivenDb + 48) / 52))
     : 0;
 
   // Dynamic filament/bias lighting calibrated to real signal level & Drive knob
-  const baseWarmth = nodeEnabled
-    ? 0.84 + Math.max(-0.12, Math.min(0.18, (kind.inputDriveDb / 24) * 0.22)) + kind.wetDry * 0.08
-    : 0.4;
+  const baseWarmth = nodeEnabled ? 0.84 + kind.wetDry * 0.08 : 0.4;
   const liveBrightness = nodeEnabled ? baseWarmth + signalEnergy * 0.36 : 0.4;
   const liveSaturate = nodeEnabled ? 0.96 + signalEnergy * 0.38 : 0.24;
   const liveContrast = nodeEnabled ? 1.0 + signalEnergy * 0.1 : 0.92;
-  const glowOpacity = nodeEnabled ? 0.16 + signalEnergy * 0.72 : 0;
-  const glowScale = 0.88 + signalEnergy * 0.28;
-  const isHot = signalEnergy >= 0.72;
+  const glowOpacity = nodeEnabled ? 0.14 + signalEnergy * 0.72 : 0;
+  const glowScale = 0.88 + signalEnergy * 0.26;
+  const isHot = hasLiveSignal && smoothedDrivenDb >= -6.0;
+  const isSweet = hasLiveSignal && smoothedDrivenDb >= -32.0 && smoothedDrivenDb < -6.0;
   const activeSegments = nodeEnabled ? Math.round(signalEnergy * 12) : 0;
 
+  // Strictly single-line fixed-width short tokens so the header NEVER wraps or shifts vertically (CLS = 0)
   const zoneLabel = !nodeEnabled
     ? 'STANDBY'
     : !hasLiveSignal
-      ? 'PRE-HEATED'
+      ? 'IDLE'
       : isHot
-        ? 'RICH HARMONICS'
-        : signalEnergy > 0.3
-          ? 'SWEET SPOT'
-          : 'LOW SIGNAL';
+        ? 'RICH'
+        : isSweet
+          ? 'SWEET'
+          : 'LOW';
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[224px_1fr] gap-5 items-start">
+    <div className="grid grid-cols-1 lg:grid-cols-[232px_1fr] gap-5 items-start">
       {/* Left: Signal-Reactive Multi-Hardware Studio Faceplate */}
       <div
         className="bg-[#0d0f12] rounded-md border p-3 flex flex-col items-center gap-2.5 transition-colors duration-150"
@@ -836,18 +879,29 @@ export function NamTubeVisualEditor({
               : `rgba(245, 158, 11, ${(0.28 + signalEnergy * 0.38).toFixed(2)})`,
         }}
       >
-        <div className="w-full flex items-center justify-between text-[10px] font-mono-num">
-          <span className="text-[#a0a8b4] tracking-wider">{hw.badge}</span>
+        <div className="w-full h-5 flex items-center justify-between gap-1.5 text-[10px] font-mono-num">
+          <span className="text-[#a0a8b4] tracking-wide whitespace-nowrap truncate min-w-0">
+            {hw.badge}
+          </span>
           <span
-            className={`px-1.5 py-0.5 rounded ${
+            className={`px-1.5 py-0.5 rounded whitespace-nowrap shrink-0 min-w-[54px] text-center ${
               !nodeEnabled
                 ? 'bg-[#171a1f] text-[#737c8a]'
                 : isHot
                   ? 'bg-[#f97316]/20 text-[#fb923c]'
-                  : hasLiveSignal
-                    ? 'bg-[#f59e0b]/15 text-[#f59e0b]'
-                    : 'bg-[#171a1f] text-[#a0a8b4]'
+                  : isSweet
+                    ? 'bg-[#34c77b]/15 text-[#34c77b]'
+                    : hasLiveSignal
+                      ? 'bg-[#f59e0b]/15 text-[#f59e0b]'
+                      : 'bg-[#171a1f] text-[#a0a8b4]'
             }`}
+            title={
+              isHot
+                ? '高諧波飽和區 (≥ -6 dBFS)'
+                : isSweet
+                  ? '最佳類比甜蜜點 (-32 ~ -6 dBFS)'
+                  : '低訊號線性區'
+            }
           >
             {zoneLabel}
           </span>
@@ -869,7 +923,7 @@ export function NamTubeVisualEditor({
           {/* Physically Positioned Filament / Bias Optical Glow Overlay */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 transition-opacity duration-75 ease-out"
+            className="pointer-events-none absolute inset-0 transition-opacity duration-100 ease-out"
             style={{
               opacity: glowOpacity,
               mixBlendMode: 'screen',
@@ -892,23 +946,25 @@ export function NamTubeVisualEditor({
           )}
         </div>
 
-        {/* Live 12-Segment Signal Input Drive & Harmonic Heat Bar */}
+        {/* Live 12-Segment Post-Preamp Signal Input Drive & Harmonic Heat Bar */}
         <div className="w-full space-y-1">
           <div className="flex items-center justify-between text-[10px] font-mono-num">
-            <span className="text-[#737c8a] flex items-center gap-1">
+            <span className="text-[#737c8a] flex items-center gap-1 whitespace-nowrap">
               <Flame
                 className={`w-3 h-3 ${
                   !nodeEnabled
                     ? 'text-[#737c8a]'
                     : isHot
                       ? 'text-[#fb923c]'
-                      : 'text-[#f59e0b]'
+                      : isSweet
+                        ? 'text-[#34c77b]'
+                        : 'text-[#f59e0b]'
                 }`}
               />
-              輸入推動熱度
+              節點推動熱度
             </span>
-            <span className="text-[#eceff4]">
-              {hasLiveSignal ? `${rawInputDb.toFixed(1)} dBFS` : '-∞ dBFS'}
+            <span className="text-[#eceff4] whitespace-nowrap">
+              {hasLiveSignal ? `${smoothedDrivenDb.toFixed(1)} dBFS` : '-∞ dBFS'}
             </span>
           </div>
           <div className="grid grid-cols-12 gap-0.5 h-2">
@@ -917,11 +973,11 @@ export function NamTubeVisualEditor({
               const segColor =
                 i >= 10
                   ? lit
-                    ? 'bg-[#ef4444]'
+                    ? 'bg-[#f97316]'
                     : 'bg-[#1f242c]'
-                  : i >= 7
+                  : i >= 4
                     ? lit
-                      ? 'bg-[#f97316]'
+                      ? 'bg-[#34c77b]'
                       : 'bg-[#1f242c]'
                     : lit
                       ? 'bg-[#f59e0b]'

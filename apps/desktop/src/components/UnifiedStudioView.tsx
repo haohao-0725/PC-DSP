@@ -1951,6 +1951,10 @@ export function UnifiedStudioView({
             />
           ) : selectedNode.kind.type === 'namModel' ? (
             <NamTubeVisualEditor
+              nodeId={selectedNode.id}
+              upstreamSources={profile.graph.edges
+                .filter((e) => e.toNode === selectedNode.id)
+                .map((e) => ({ nodeId: e.fromNode, gainDb: e.gainDb }))}
               kind={selectedNode.kind}
               nodeEnabled={selectedNode.enabled}
               telemetry={telemetry}
