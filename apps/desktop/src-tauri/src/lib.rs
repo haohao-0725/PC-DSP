@@ -72,6 +72,7 @@ pub fn run() {
                     "quit" => {
                         let st = app.state::<AppState>();
                         if let Ok(mut g) = st.0.lock() {
+                            g.mic_monitor.stop();
                             g.engine.stop();
                         };
                         app.exit(0);
@@ -108,6 +109,7 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if let Ok(mut g) = window.app_handle().state::<AppState>().0.lock() {
+                    g.mic_monitor.stop();
                     g.engine.stop();
                 }
             }
@@ -141,7 +143,12 @@ pub fn run() {
             commands::update_tray_preference,
             commands::get_telemetry,
             commands::reset_xruns,
+            commands::start_mic_monitor,
+            commands::stop_mic_monitor,
+            commands::get_mic_monitor_level,
+            commands::play_calibration_test_burst,
             commands::run_calibration_sweep,
+            commands::set_calibration_baseline,
             commands::resmooth_capture,
             commands::compute_calibration_autoeq,
             commands::apply_and_verify_calibration,
@@ -169,6 +176,7 @@ pub fn run() {
         RunEvent::Exit => {
             let st = app_handle.state::<AppState>();
             if let Ok(mut g) = st.0.lock() {
+                g.mic_monitor.stop();
                 g.engine.stop();
             };
         }

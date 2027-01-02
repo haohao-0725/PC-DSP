@@ -99,7 +99,7 @@ jobs:
       - name: Package Deterministic Universal DMG (with PC-DSP.app + PC-DSP Audio.driver)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.8"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="1.1.9"; fi
           APP_SRC="$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           if [ -z "$APP_SRC" ]; then
             echo "ERROR: Built .app bundle not found!"
@@ -158,8 +158,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.pcdsp.monitor-bridge</string>
             <key>CFBundleName</key><string>PC-DSP Monitor</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>1.1.8</string>
-            <key>CFBundleVersion</key><string>1.1.8</string>
+            <key>CFBundleShortVersionString</key><string>1.1.9</string>
+            <key>CFBundleVersion</key><string>1.1.9</string>
           </dict>
           </plist>
           EOF
@@ -226,6 +226,12 @@ jobs:
           3. **⚠️ 必開麥克風隱私權限**：首次啟動引擎時系統會自動彈出「PC-DSP 想要取用麥克風」視窗，請點選「**允許**」（若先前裝過舊版 `v1.1.0`，可先執行 `tccutil reset Microphone com.pcdsp.desktop` 重置快取再開啟）。詳見 [docs/macos-setup.md](https://github.com/haohao-0725/PC-DSP/blob/main/docs/macos-setup.md)。
 
           ---
+
+          ### ✨ v1.1.9 聲學量測硬體全流程修復、互動式多點視覺引導與 AutoEQ / 介面全面優化
+          - **實體硬體聲學量測修復與即時麥克風監看／喇叭試音**：聲學量測校正預設改為實體硬體模式並常駐顯示麥克風輸入、動態實體通道、測試喇叭輸出與掃頻聲道（L+R / L / R）；新增「檢查麥克風訊號」即時 dBFS 電平表、「喇叭試音（1.2s）」與掃頻後實際 I/O 及收音峰值診斷條；自動識別 EVO 4 `Loop-back` 避開虛擬迴路並於掃頻時自動暫停背景路由與真空管 NAM 染色。
+          - **互動式多點空間平均引導（1 / 3 / 5 點）＋ 桌面俯視視覺圖示**：選用 3 點或 5 點平均時展開工程級桌面俯視圖，逐步標示下一步移動方向、±12 cm 黃金甜蜜區與高度提示；按一下掃一點、即時疊畫單點淡線與最新 RMS 平均曲線，支援任意單點刪除重測。
+          - **AutoEQ 合成增益保護、低頻滾降斷崖偵測、FIR 自動串接與二次驗證音量補償**：嚴格遵守畫面設定的拉升上限並加上整條 EQ 總合成正增益天花板（杜絕低頻滾降區疊加爆衝與異常 Auto-Headroom）；自動偵測小型喇叭低頻物理截止點提供一鍵套用建議；勾選 FIR 時自動插入「聲學校正 FIR」節點；二次驗證自動進行安全電平補償（上限 `-1.5 dBFS` 零削波）讓驗證音量不再驟降。
+          - **切頁進度常駐保留與全介面防裁切修復**：在主控台與聲學量測校正／無線 IEM 比對頁間自由切換不再遺失量測進度；修復校正頁診斷條溢位裁切與主控台 EQ 圖表動態 Y 軸（±24 → ±48 dB）防削頂。
 
           ### ✨ v1.1.8 無線 IEM 電氣迴路比對校正（粉紅噪音抗漂移模式）、耳機專用 NAM 模型與即時訊號驅動硬體面板
           - **新增「無線 IEM / 線材比對」附加工具**：位於左側「附加工具 → 無線 IEM 比對」，免人工耳、不套用麥克風 `.cal` 檔，靠音效卡迴路即可比對「有線直連」與「無線 IEM 發射／接收器」的頻響差異，自動計算 64-bit 反相補償 EQ（與選用最小相位 FIR 殘差修整）並一鍵存為耳機 Profile（內建 Auto-Headroom 與喇叭↔耳機切換音量保護）。

@@ -422,6 +422,26 @@ export interface MeasurementCaptureResult {
   micCalApplied: string | null;
   simulated: boolean;
   clippedOutput: boolean;
+  micInputPeakDbfs: number;
+  micInputClipped: boolean;
+  micInputTooQuiet: boolean;
+  micDeviceUsed: string;
+  outputDeviceUsed: string;
+  recommendedMinHz: number;
+  recommendedMaxHz: number;
+}
+
+export interface MicMonitorSnapshot {
+  active: boolean;
+  deviceName: string;
+  channelIndex: number;
+  maxChannels: number;
+  sampleRateHz: number;
+  peakDbfs: number;
+  rmsDbfs: number;
+  clipping: boolean;
+  signalPresent: boolean;
+  lastError: string | null;
 }
 
 export interface AutoEqConfig {

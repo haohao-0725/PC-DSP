@@ -966,12 +966,15 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'calibrate' && (
+          <div className={activeTab === 'calibrate' ? 'block' : 'hidden'}>
             <CalibrationWizardView
+              isActive={activeTab === 'calibrate'}
               activeProfile={activeProfile}
               inventory={inventory}
+              preferredOutputDevice={routingDraft.outputDeviceName}
               micCalName={boot.micCalName}
               sampleRateHz={routingStatus.sampleRateHz}
+              onRefreshDevices={() => void refreshDevices()}
               onMicCalLoaded={(name) =>
                 setBoot((prev) => (prev ? { ...prev, micCalName: name } : prev))
               }
@@ -994,7 +997,7 @@ export default function App() {
               }}
               onStatusMessage={(msg) => setStatusMessage(msg)}
             />
-          )}
+          </div>
 
           {activeTab === 'deviceTest' && (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
@@ -1411,7 +1414,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'loopback' && (
+          <div className={activeTab === 'loopback' ? 'block' : 'hidden'}>
             <LoopbackCalibrationView
               inventory={inventory}
               sampleRateHz={routingStatus.sampleRateHz}
@@ -1435,7 +1438,7 @@ export default function App() {
               }}
               onStatusMessage={(msg) => setStatusMessage(msg)}
             />
-          )}
+          </div>
 
           {activeTab === 'pa' && (
             <PaMatrixView

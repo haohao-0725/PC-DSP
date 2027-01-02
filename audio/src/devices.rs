@@ -58,6 +58,8 @@ pub fn is_likely_virtual_device(name: &str) -> bool {
         || l.contains("blackhole")
         || l.contains("virtual")
         || l.contains("loopback")
+        || l.contains("loop-back")
+        || l.contains("loop back")
         || l.contains("voicemeeter")
         || l.contains("soundflower")
         || l.contains("pc-dsp")

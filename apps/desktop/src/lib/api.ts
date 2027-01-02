@@ -8,6 +8,7 @@ import type {
   CalibrationVerifyPayload,
   DeleteProfileResponse,
   FrequencyResponse,
+  GeneratorChannel,
   GeneratorConfig,
   LoadedFirWav,
   LoopbackAutoEqConfig,
@@ -17,6 +18,7 @@ import type {
   LoopbackCaptureRole,
   LoopbackVerifyResult,
   MeasurementCaptureResult,
+  MicMonitorSnapshot,
   NamModelInfo,
   OutputGroup,
   PeqBand,
@@ -81,6 +83,16 @@ export const api = {
     invoke<void>('update_tray_preference', { minimizeToTrayOnClose }),
   getTelemetry: () => invoke<TelemetrySnapshot>('get_telemetry'),
   resetXruns: () => invoke<void>('reset_xruns'),
+  startMicMonitor: (micDeviceName: string | null, micChannelIndex: number) =>
+    invoke<MicMonitorSnapshot>('start_mic_monitor', { micDeviceName, micChannelIndex }),
+  stopMicMonitor: () => invoke<void>('stop_mic_monitor'),
+  getMicMonitorLevel: () => invoke<MicMonitorSnapshot>('get_mic_monitor_level'),
+  playCalibrationTestBurst: (params: {
+    outputDeviceName: string | null;
+    outputChannelStart: number;
+    sweepChannel: GeneratorChannel;
+    levelDbfs: number;
+  }) => invoke<string>('play_calibration_test_burst', params),
   runCalibrationSweep: (
     request: SweepCaptureRequest,
     smoothing: SmoothingMode,
@@ -90,6 +102,14 @@ export const api = {
       request,
       smoothing,
       includeBaselineLt,
+    }),
+  setCalibrationBaseline: (
+    captures: MeasurementCaptureResult[],
+    smoothing: SmoothingMode,
+  ) =>
+    invoke<MeasurementCaptureResult | null>('set_calibration_baseline', {
+      captures,
+      smoothing,
     }),
   resmoothCapture: (rawFr: FrequencyResponse, smoothing: SmoothingMode) =>
     invoke<FrequencyResponse>('resmooth_capture', { rawFr, smoothing }),

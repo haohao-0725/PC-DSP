@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use pcdsp_audio::{
     devices::{list_audio_inventory, AudioInventory},
-    generator::GeneratorConfig,
+    generator::{GeneratorChannel, GeneratorConfig},
     measurement::{
-        apply_autoeq_and_verify, run_dual_fft_snapshot, run_electrical_loopback_capture,
-        run_ess_capture, verify_loopback_compensation, CalibrationVerifyPayload,
+        aggregate_measurement_captures, apply_autoeq_and_verify, play_speaker_test_burst,
+        run_dual_fft_snapshot, run_electrical_loopback_capture, run_ess_capture,
+        sanitize_profile_for_measurement, verify_loopback_compensation, CalibrationVerifyPayload,
         LoopbackCaptureRequest, LoopbackCaptureResult, LoopbackCaptureRole, LoopbackVerifyResult,
-        MeasurementCaptureResult, SweepCaptureRequest,
+        MeasurementCaptureResult, MicMonitorSnapshot, SweepCaptureRequest,
     },
     meter::TelemetrySnapshot,
     nam::{
@@ -741,6 +742,78 @@ pub fn reset_xruns(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn start_mic_monitor(
+    mic_device_name: Option<String>,
+    mic_channel_index: usize,
+    state: State<'_, AppState>,
+) -> Result<MicMonitorSnapshot, String> {
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut g = st.lock().map_err(|e| e.to_string())?;
+        g.mic_monitor
+            .start(mic_device_name, mic_channel_index)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("啟動麥克風監看失敗：{e}"))?
+}
+
+#[tauri::command]
+pub fn stop_mic_monitor(state: State<'_, AppState>) -> Result<(), String> {
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    g.mic_monitor.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_mic_monitor_level(state: State<'_, AppState>) -> Result<MicMonitorSnapshot, String> {
+    let g = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(g.mic_monitor.snapshot())
+}
+
+#[tauri::command]
+pub async fn play_calibration_test_burst(
+    output_device_name: Option<String>,
+    output_channel_start: usize,
+    sweep_channel: GeneratorChannel,
+    level_dbfs: f64,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let st = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let paused_routing = {
+            let mut g = st.lock().map_err(|e| e.to_string())?;
+            if g.engine.status().running {
+                let cfg = g.engine.config();
+                g.engine.stop();
+                Some(cfg)
+            } else {
+                None
+            }
+        };
+
+        let res = play_speaker_test_burst(
+            output_device_name.as_deref(),
+            output_channel_start,
+            sweep_channel,
+            level_dbfs,
+            1.2,
+        )
+        .map_err(|e| e.to_string());
+
+        if let Some(cfg) = paused_routing {
+            if let Ok(mut g) = st.lock() {
+                let active = g.active_profile();
+                let _ = g.engine.start(cfg, &active);
+            }
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("喇叭試音任務中斷：{e}"))?
+}
+
+#[tauri::command]
 pub async fn run_calibration_sweep(
     request: SweepCaptureRequest,
     smoothing: SmoothingMode,
@@ -749,36 +822,42 @@ pub async fn run_calibration_sweep(
 ) -> Result<MeasurementCaptureResult, String> {
     let st = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let (base_profile, mic_cal, paused_routing) = {
+        let (base_profile, mic_cal, paused_routing, paused_mic) = {
             let mut g = st.lock().map_err(|e| e.to_string())?;
-            let mut p = g.active_profile();
-            for n in &mut p.graph.nodes {
-                if matches!(n.kind, NodeKind::CalibrationEq { .. } | NodeKind::ToneEq { .. }) {
-                    n.enabled = false;
-                }
-                if !include_baseline_lt && matches!(n.kind, NodeKind::LinkwitzTransform { .. }) {
-                    n.enabled = false;
-                }
-            }
-            // Pause live routing during real hardware full-duplex sweeps so playback never contaminates mic capture
-            let paused = if !request.use_simulated_room && g.engine.status().running {
+            let active = g.active_profile();
+            let clean_base = sanitize_profile_for_measurement(&active, include_baseline_lt, false);
+            // Pause live routing & mic monitor during real hardware full-duplex sweeps so playback
+            // never contaminates mic capture and the mic stream is never busy.
+            let paused_rt = if !request.use_simulated_room && g.engine.status().running {
                 let cfg = g.engine.config();
                 g.engine.stop();
                 Some(cfg)
             } else {
                 None
             };
-            (p, g.active_mic_cal.clone(), paused)
+            let paused_m = if !request.use_simulated_room {
+                let prev = g.mic_monitor.active_request();
+                if prev.is_some() {
+                    g.mic_monitor.stop();
+                }
+                prev
+            } else {
+                None
+            };
+            (clean_base, g.active_mic_cal.clone(), paused_rt, paused_m)
         };
 
         let capture_res =
-            run_ess_capture(&request, Some(&base_profile), mic_cal.as_ref(), smoothing)
+            run_ess_capture(&request, base_profile.as_ref(), mic_cal.as_ref(), smoothing)
                 .map_err(|e| e.to_string());
 
         if let Ok(mut g) = st.lock() {
             if let Some(cfg) = paused_routing {
                 let active = g.active_profile();
                 let _ = g.engine.start(cfg, &active);
+            }
+            if let Some((dev, ch)) = paused_mic {
+                let _ = g.mic_monitor.start(dev, ch);
             }
             if let Ok(ref capture) = capture_res {
                 g.last_before_capture = Some(capture.clone());
@@ -788,6 +867,22 @@ pub async fn run_calibration_sweep(
     })
     .await
     .map_err(|e| format!("掃頻量測任務中斷：{e}"))?
+}
+
+#[tauri::command]
+pub fn set_calibration_baseline(
+    captures: Vec<MeasurementCaptureResult>,
+    smoothing: SmoothingMode,
+    state: State<'_, AppState>,
+) -> Result<Option<MeasurementCaptureResult>, String> {
+    let mut g = state.0.lock().map_err(|e| e.to_string())?;
+    if captures.is_empty() {
+        g.last_before_capture = None;
+        return Ok(None);
+    }
+    let avg = aggregate_measurement_captures(&captures, smoothing).map_err(|e| e.to_string())?;
+    g.last_before_capture = Some(avg.clone());
+    Ok(Some(avg))
 }
 
 #[tauri::command]
@@ -821,7 +916,7 @@ pub async fn apply_and_verify_calibration(
 ) -> Result<CalibrationVerifyPayload, String> {
     let st = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let (active_profile, before, mic_cal, paused_routing) = {
+        let (active_profile, before, mic_cal, paused_routing, paused_mic) = {
             let mut g = st.lock().map_err(|e| e.to_string())?;
             let before = g
                 .last_before_capture
@@ -834,7 +929,22 @@ pub async fn apply_and_verify_calibration(
             } else {
                 None
             };
-            (g.active_profile(), before, g.active_mic_cal.clone(), paused)
+            let paused_m = if !verify_request.use_simulated_room {
+                let prev = g.mic_monitor.active_request();
+                if prev.is_some() {
+                    g.mic_monitor.stop();
+                }
+                prev
+            } else {
+                None
+            };
+            (
+                g.active_profile(),
+                before,
+                g.active_mic_cal.clone(),
+                paused,
+                paused_m,
+            )
         };
 
         let payload_res = apply_autoeq_and_verify(
@@ -855,6 +965,9 @@ pub async fn apply_and_verify_calibration(
                     let active = g.active_profile();
                     let _ = g.engine.start(cfg, &active);
                 }
+                if let Some((dev, ch)) = paused_mic {
+                    let _ = g.mic_monitor.start(dev, ch);
+                }
                 return Err(err);
             }
         };
@@ -869,6 +982,9 @@ pub async fn apply_and_verify_calibration(
             if dec.triggered {
                 g.last_guard_decision = Some(dec);
             }
+        }
+        if let Some((dev, ch)) = paused_mic {
+            let _ = g.mic_monitor.start(dev, ch);
         }
         save_workspace(&g.workspace)?;
         g.sync_active_profile_file();
@@ -890,7 +1006,7 @@ pub async fn run_dual_fft_check(
 ) -> Result<TransferFunctionResult, String> {
     let st = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let (sr, active, paused_routing) = {
+        let (sr, active, paused_routing, paused_mic) = {
             let mut g = st.lock().map_err(|e| e.to_string())?;
             let sr = g.engine.status().sample_rate_hz.max(44_100);
             let active = if apply_active_profile {
@@ -905,7 +1021,16 @@ pub async fn run_dual_fft_check(
             } else {
                 None
             };
-            (sr, active, paused)
+            let paused_m = if !use_simulated_room {
+                let prev = g.mic_monitor.active_request();
+                if prev.is_some() {
+                    g.mic_monitor.stop();
+                }
+                prev
+            } else {
+                None
+            };
+            (sr, active, paused, paused_m)
         };
 
         let res = run_dual_fft_snapshot(
@@ -920,10 +1045,13 @@ pub async fn run_dual_fft_check(
         )
         .map_err(|e| e.to_string());
 
-        if let Some(cfg) = paused_routing {
-            if let Ok(mut g) = st.lock() {
+        if let Ok(mut g) = st.lock() {
+            if let Some(cfg) = paused_routing {
                 let cur = g.active_profile();
                 let _ = g.engine.start(cfg, &cur);
+            }
+            if let Some((dev, ch)) = paused_mic {
+                let _ = g.mic_monitor.start(dev, ch);
             }
         }
         res
@@ -1010,15 +1138,25 @@ pub async fn run_loopback_capture(
     tauri::async_runtime::spawn_blocking(move || {
         // Pause live routing during real hardware full-duplex loopback sweeps so desktop playback
         // never mixes into the cable/wireless transceiver capture.
-        let paused_routing = {
+        let (paused_routing, paused_mic) = {
             let mut g = st.lock().map_err(|e| e.to_string())?;
-            if !request.use_simulated_wireless && g.engine.status().running {
+            let paused_rt = if !request.use_simulated_wireless && g.engine.status().running {
                 let cfg = g.engine.config();
                 g.engine.stop();
                 Some(cfg)
             } else {
                 None
-            }
+            };
+            let paused_m = if !request.use_simulated_wireless {
+                let prev = g.mic_monitor.active_request();
+                if prev.is_some() {
+                    g.mic_monitor.stop();
+                }
+                prev
+            } else {
+                None
+            };
+            (paused_rt, paused_m)
         };
 
         let capture_res =
@@ -1028,6 +1166,9 @@ pub async fn run_loopback_capture(
         if let Some(cfg) = paused_routing {
             let active = g.active_profile();
             let _ = g.engine.start(cfg, &active);
+        }
+        if let Some((dev, ch)) = paused_mic {
+            let _ = g.mic_monitor.start(dev, ch);
         }
 
         let capture = capture_res?;
@@ -1117,7 +1258,7 @@ pub async fn verify_loopback_calibration(
 ) -> Result<LoopbackVerifyResult, String> {
     let st = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let (ref_cap, dut_cap, paused_routing) = {
+        let (ref_cap, dut_cap, paused_routing, paused_mic) = {
             let mut g = st.lock().map_err(|e| e.to_string())?;
             let r = g
                 .last_loopback_ref
@@ -1134,7 +1275,16 @@ pub async fn verify_loopback_calibration(
             } else {
                 None
             };
-            (r, d, paused)
+            let paused_m = if !request.use_simulated_wireless {
+                let prev = g.mic_monitor.active_request();
+                if prev.is_some() {
+                    g.mic_monitor.stop();
+                }
+                prev
+            } else {
+                None
+            };
+            (r, d, paused, paused_m)
         };
 
         let fs = request.sample_rate_hz.clamp(44_100, 192_000) as f64;
@@ -1170,10 +1320,13 @@ pub async fn verify_loopback_calibration(
             Err(err) => Err(err),
         };
 
-        if let Some(cfg) = paused_routing {
-            if let Ok(mut g) = st.lock() {
+        if let Ok(mut g) = st.lock() {
+            if let Some(cfg) = paused_routing {
                 let active = g.active_profile();
                 let _ = g.engine.start(cfg, &active);
+            }
+            if let Some((dev, ch)) = paused_mic {
+                let _ = g.mic_monitor.start(dev, ch);
             }
         }
         verify_res
@@ -1257,6 +1410,7 @@ pub async fn save_loopback_profile(
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
     if let Ok(mut g) = state.0.lock() {
+        g.mic_monitor.stop();
         g.engine.stop();
     }
     app.exit(0);

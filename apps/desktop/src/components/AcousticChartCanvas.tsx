@@ -73,12 +73,40 @@ export function AcousticChartCanvas({
     );
   };
 
-  const yRange =
-    chartMode === 'magnitude'
-      ? { min: -24, max: 24, step: 6, unit: 'dB' }
-      : chartMode === 'phase'
-        ? { min: -180, max: 180, step: 45, unit: '°' }
-        : { min: -5, max: 35, step: 5, unit: 'ms' };
+  // Dynamic magnitude Y-axis range: stays clean at ±24 dB normally, automatically expands in
+  // 6 dB increments (up to ±48 dB) if Linkwitz Transform + EQ curves exceed ±22 dB so peaks never clip!
+  const yRange = useMemo(() => {
+    if (chartMode === 'phase') {
+      return { min: -180, max: 180, step: 45, unit: '°' };
+    }
+    if (chartMode === 'groupDelay') {
+      return { min: -5, max: 35, step: 5, unit: 'ms' };
+    }
+    let maxAbs = 22;
+    if (analysis) {
+      for (const v of analysis.magLDb) {
+        if (Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v));
+      }
+      for (const v of analysis.magRDb) {
+        if (Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v));
+      }
+      if (Number.isFinite(analysis.autoHeadroomDb)) {
+        maxAbs = Math.max(maxAbs, Math.abs(analysis.autoHeadroomDb));
+      }
+    }
+    for (const b of editableBands) {
+      if (bandHasGain(b.filterType) && Number.isFinite(b.gainDb)) {
+        maxAbs = Math.max(maxAbs, Math.abs(b.gainDb));
+      }
+    }
+    const bound =
+      maxAbs <= 22 ? 24 : Math.min(48, Math.ceil((maxAbs + 2) / 6) * 6);
+    const step = bound >= 36 ? 12 : 6;
+    return { min: -bound, max: bound, step, unit: 'dB' };
+  }, [chartMode, analysis, editableBands]);
+
+  const yRangeRef = useRef(yRange);
+  yRangeRef.current = yRange;
 
   const valToY = (v: number, padT: number, plotH: number) => {
     const t = (v - yRange.min) / (yRange.max - yRange.min);
@@ -134,7 +162,8 @@ export function AcousticChartCanvas({
           if (typeof band.filterType !== 'string') continue;
           const bx = freqToX(band.freqHz, PAD_L, plotW);
           const byVal = bandHasGain(band.filterType) ? band.gainDb : 0;
-          const t = (byVal - -24) / 48;
+          const yr = yRangeRef.current;
+          const t = (byVal - yr.min) / (yr.max - yr.min);
           const by = PAD_T + (1 - Math.max(0, Math.min(1, t))) * plotH;
           const dist = Math.hypot(mx - bx, my - by);
           if (dist <= bestDist) {
@@ -341,7 +370,9 @@ export function AcousticChartCanvas({
         drawSeries(analysis.groupDelayLMs, '#34c77b', 2.0);
       }
 
-      // Draw numbered draggable PEQ control handles (draw active/hovered last so they stay on top!)
+      ctx.restore();
+
+      // Draw numbered draggable PEQ control handles AFTER clip restore so border handles never clip!
       if (chartMode === 'magnitude') {
         const indexed = editableBands
           .map((band, idx) => ({ band, num: idx + 1 }))
@@ -358,9 +389,9 @@ export function AcousticChartCanvas({
         ];
 
         for (const { band, num } of drawOrder) {
-          const x = freqToX(band.freqHz, PAD_L, plotW);
+          const x = Math.max(PAD_L + 10, Math.min(PAD_L + plotW - 10, freqToX(band.freqHz, PAD_L, plotW)));
           const yVal = bandHasGain(band.filterType) ? band.gainDb : 0;
-          const y = valToY(yVal, PAD_T, plotH);
+          const y = Math.max(PAD_T + 10, Math.min(PAD_T + plotH - 10, valToY(yVal, PAD_T, plotH)));
           const selected = band.id === selectedBandId || band.id === draggingId;
           const hovered = band.id === hoveredBandId;
           const radius = selected ? 10 : hovered ? 9.5 : 8.5;
@@ -397,8 +428,6 @@ export function AcousticChartCanvas({
           ctx.fillText(String(num), x, y + 0.5);
         }
       }
-
-      ctx.restore();
     }
 
     // Hover crosshair readout
@@ -428,6 +457,7 @@ export function AcousticChartCanvas({
     chartMode,
     hoverInfo,
     hasChannelSplit,
+    yRange,
     resizeTick,
   ]);
 
@@ -514,7 +544,7 @@ export function AcousticChartCanvas({
   const activeHandleBand = activeHandleIdx >= 0 ? editableBands[activeHandleIdx] : null;
 
   return (
-    <div className="relative w-full h-full min-h-[250px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] overflow-hidden">
+    <div className="relative w-full h-full bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] overflow-hidden">
       <canvas
         ref={canvasRef}
         onPointerDown={handlePointerDown}
