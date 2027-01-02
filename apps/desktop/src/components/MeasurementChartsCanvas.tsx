@@ -19,6 +19,7 @@ interface MeasurementChartsCanvasProps {
   tab: MeasurementChartTab;
   beforeCapture: MeasurementCaptureResult | null;
   afterCapture: MeasurementCaptureResult | null;
+  pointCaptures?: MeasurementCaptureResult[];
   autoeq: AutoEqResult | null;
   transferFn: TransferFunctionResult | null;
   coherenceThreshold?: number;
@@ -43,6 +44,7 @@ export function MeasurementChartsCanvas({
   tab,
   beforeCapture,
   afterCapture,
+  pointCaptures,
   autoeq,
   transferFn,
   coherenceThreshold = 0.7,
@@ -169,12 +171,20 @@ export function MeasurementChartsCanvas({
       drawFreqGrid();
       drawYGrid(-18, 18, 6, (v) => `${v > 0 ? '+' : ''}${v}`);
 
+      // Subtle individual spatial-point overlays when averaging >= 2 positions
+      if (pointCaptures && pointCaptures.length >= 2) {
+        for (const pt of pointCaptures) {
+          const pAligned = alignMidband(pt.smoothedFr.freqsHz, pt.smoothedFr.magnitudeDb);
+          drawLine(pt.smoothedFr.freqsHz, pAligned, -18, 18, 'rgba(148, 163, 184, 0.22)', 1.0);
+        }
+      }
+
       if (beforeCapture) {
         const bAligned = alignMidband(
           beforeCapture.smoothedFr.freqsHz,
           beforeCapture.smoothedFr.magnitudeDb,
         );
-        drawLine(beforeCapture.smoothedFr.freqsHz, bAligned, -18, 18, 'rgba(236,239,244,0.45)', 1.8, [
+        drawLine(beforeCapture.smoothedFr.freqsHz, bAligned, -18, 18, 'rgba(236,239,244,0.62)', 1.8, [
           3, 3,
         ]);
       }
@@ -403,7 +413,7 @@ export function MeasurementChartsCanvas({
     }
 
     ctx.restore();
-  }, [tab, beforeCapture, afterCapture, autoeq, transferFn, activeCapture, coherenceThreshold, resizeTick]);
+  }, [tab, beforeCapture, afterCapture, pointCaptures, autoeq, transferFn, activeCapture, coherenceThreshold, resizeTick]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -421,7 +431,7 @@ export function MeasurementChartsCanvas({
   };
 
   return (
-    <div className="relative w-full h-full min-h-[260px] bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] overflow-hidden">
+    <div className="relative w-full h-full bg-[#0d0f12] rounded border border-[rgba(236,239,244,0.08)] overflow-hidden">
       <canvas
         ref={canvasRef}
         onMouseMove={handleMouseMove}

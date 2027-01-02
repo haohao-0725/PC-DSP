@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use pcdsp_audio::generator::GeneratorConfig;
-use pcdsp_audio::measurement::{LoopbackCaptureResult, MeasurementCaptureResult};
+use pcdsp_audio::measurement::{LiveMicMonitor, LoopbackCaptureResult, MeasurementCaptureResult};
 use pcdsp_audio::routing::LiveRoutingEngine;
 use pcdsp_core::codec::MicCalibration;
 use pcdsp_core::model::Profile;
@@ -14,6 +14,7 @@ use crate::storage::{load_workspace, write_active_profile_sync, PersistedWorkspa
 pub struct AppStateInner {
     pub workspace: PersistedWorkspace,
     pub engine: LiveRoutingEngine,
+    pub mic_monitor: LiveMicMonitor,
     pub global_bypass: bool,
     pub muted: bool,
     pub generator: GeneratorConfig,
@@ -60,6 +61,7 @@ impl AppState {
         let mut inner = AppStateInner {
             workspace,
             engine: LiveRoutingEngine::new(),
+            mic_monitor: LiveMicMonitor::new(),
             global_bypass: false,
             muted: false,
             generator: GeneratorConfig::default(),

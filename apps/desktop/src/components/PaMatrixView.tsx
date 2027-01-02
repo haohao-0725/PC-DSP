@@ -203,9 +203,9 @@ export function PaMatrixView({
   };
 
   return (
-    <div className="flex flex-col gap-3 h-full min-h-0">
+    <div className="space-y-3 pb-2">
       {/* Top: Live Dual-FFT Transfer Function + Coherence Analyzer */}
-      <section className="flex flex-col gap-2 h-[300px] shrink-0">
+      <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             <Radio className="w-4 h-4 text-[#38bdf8]" />
@@ -244,7 +244,7 @@ export function PaMatrixView({
           </div>
         </div>
 
-        <div className="flex-1 min-h-0">
+        <div className="h-[250px] w-full">
           <MeasurementChartsCanvas
             tab="transfer"
             beforeCapture={null}
@@ -257,7 +257,7 @@ export function PaMatrixView({
       </section>
 
       {/* Bottom: Multi-Way PA Bus Time-Alignment & Polarity Matrix */}
-      <section className="dsp-panel rounded p-3.5 flex-1 min-h-0 overflow-y-auto space-y-3 text-xs">
+      <section className="dsp-panel rounded p-3.5 space-y-3 text-xs">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="font-semibold text-sm flex items-center gap-2">

@@ -1,4 +1,6 @@
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -10,7 +12,7 @@ use pcdsp_core::{
         spatial_average_responses, CsdWaterfall, EssConfig, FrequencyResponse, ImpulseResponse,
         SmoothingMode, ThdAnalysis, TransferFunctionResult,
     },
-    autoeq::{compute_autoeq, AutoEqConfig, AutoEqResult},
+    autoeq::{compute_autoeq, detect_effective_bandwidth, AutoEqConfig, AutoEqResult},
     codec::MicCalibration,
     filter::{design_filter, BiquadState, BiquadTopology, ChannelMask, FilterType, PeqBand},
     linear_to_db,
@@ -18,7 +20,7 @@ use pcdsp_core::{
         analyze_pink_noise_welch_response, compute_loopback_differential, LoopbackDiffResult,
         LoopbackMeasurementMode,
     },
-    model::{CalibrationSummary, NodeKind, Profile},
+    model::{CalibrationSummary, DspEdge, DspNode, NodeKind, Profile},
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
@@ -107,6 +109,7 @@ fn align_bulk_delay(reference: &[f64], measured: &[f64], max_lag_frames: usize) 
 }
 
 use crate::{
+    devices::is_likely_virtual_device,
     dsp::DualSlotDspEngine,
     generator::{GeneratorChannel, GeneratorConfig, GeneratorMode, SignalGenerator},
     offline::SimulatedSpeakerRoom,
@@ -146,6 +149,285 @@ pub struct MeasurementCaptureResult {
     pub mic_cal_applied: Option<String>,
     pub simulated: bool,
     pub clipped_output: bool,
+    #[serde(default)]
+    pub mic_input_peak_dbfs: f64,
+    #[serde(default)]
+    pub mic_input_clipped: bool,
+    #[serde(default)]
+    pub mic_input_too_quiet: bool,
+    #[serde(default)]
+    pub mic_device_used: String,
+    #[serde(default)]
+    pub output_device_used: String,
+    #[serde(default)]
+    pub recommended_min_hz: f64,
+    #[serde(default)]
+    pub recommended_max_hz: f64,
+}
+
+/// RMS power-average multiple interactively collected spatial measurement points into a single
+/// baseline `MeasurementCaptureResult` (preserving point 0's IR/CSD/THD reference while combining
+/// all spatial points' frequency responses and worst-case mic peak diagnostics).
+pub fn aggregate_measurement_captures(
+    captures: &[MeasurementCaptureResult],
+    smoothing: SmoothingMode,
+) -> Result<MeasurementCaptureResult, AudioError> {
+    if captures.is_empty() {
+        return Err(AudioError::Measurement(
+            "沒有可供平均的掃頻紀錄".to_string(),
+        ));
+    }
+    if captures.len() == 1 {
+        let mut single = captures[0].clone();
+        single.smoothed_fr = smooth_frequency_response(&single.raw_fr, smoothing);
+        let (rec_min, rec_max) = detect_effective_bandwidth(&single.raw_fr);
+        single.recommended_min_hz = rec_min;
+        single.recommended_max_hz = rec_max;
+        single.points_averaged = 1;
+        return Ok(single);
+    }
+
+    let frs: Vec<FrequencyResponse> = captures.iter().map(|c| c.raw_fr.clone()).collect();
+    let raw_fr = spatial_average_responses(&frs)?;
+    let smoothed_fr = smooth_frequency_response(&raw_fr, smoothing);
+    let (recommended_min_hz, recommended_max_hz) = detect_effective_bandwidth(&raw_fr);
+
+    let mut out = captures[0].clone();
+    out.raw_fr = raw_fr;
+    out.smoothed_fr = smoothed_fr;
+    out.points_averaged = captures.len();
+    out.mic_input_peak_dbfs = captures
+        .iter()
+        .map(|c| c.mic_input_peak_dbfs)
+        .fold(f64::NEG_INFINITY, f64::max);
+    out.mic_input_clipped = captures.iter().any(|c| c.mic_input_clipped);
+    out.mic_input_too_quiet = captures.iter().all(|c| c.mic_input_too_quiet);
+    out.clipped_output = captures.iter().any(|c| c.clipped_output);
+    out.recommended_min_hz = recommended_min_hz;
+    out.recommended_max_hz = recommended_max_hz;
+    Ok(out)
+}
+
+/// Insert a minimum-phase calibration FIR node directly downstream of `CalibrationEq` (or before
+/// `TruePeakLimiter`/`Output` as fallback) if the profile does not yet contain a `FirConvolver`.
+fn ensure_calibration_fir_node(
+    profile: &mut Profile,
+    taps: &[f64],
+    phase_mode: pcdsp_core::filter::FirPhaseMode,
+) {
+    // Prefer updating existing auto-created `cal-fir` or any existing FirConvolver node
+    let existing_idx = profile
+        .graph
+        .nodes
+        .iter()
+        .position(|n| n.id == "cal-fir")
+        .or_else(|| {
+            profile
+                .graph
+                .nodes
+                .iter()
+                .position(|n| matches!(n.kind, NodeKind::FirConvolver { .. }))
+        });
+    if let Some(idx) = existing_idx {
+        let existing = &mut profile.graph.nodes[idx];
+        if let NodeKind::FirConvolver {
+            label,
+            phase_mode: pm,
+            ir_path,
+            taps_l,
+            taps_r,
+        } = &mut existing.kind
+        {
+            *label = format!("AutoEQ FIR ({} taps)", taps.len());
+            *pm = phase_mode;
+            *ir_path = None;
+            *taps_l = taps.to_vec();
+            *taps_r = taps.to_vec();
+            existing.enabled = true;
+        }
+        return;
+    }
+
+    // Splice a new `cal-fir` node directly after CalibrationEq (or before Limiter/Output)
+    let cal_id = profile
+        .graph
+        .nodes
+        .iter()
+        .find(|n| matches!(n.kind, NodeKind::CalibrationEq { .. }))
+        .map(|n| (n.id.clone(), n.x, n.y));
+
+    let fir_id = "cal-fir".to_string();
+    let fir_kind = NodeKind::FirConvolver {
+        label: format!("AutoEQ FIR ({} taps)", taps.len()),
+        phase_mode,
+        ir_path: None,
+        taps_l: taps.to_vec(),
+        taps_r: taps.to_vec(),
+    };
+
+    if let Some((cid, cx, cy)) = cal_id {
+        if let Some(edge_idx) = profile
+            .graph
+            .edges
+            .iter()
+            .position(|e| e.from_node == cid && e.from_port == 0)
+        {
+            let orig = profile.graph.edges[edge_idx].clone();
+            let dst_x = profile
+                .graph
+                .nodes
+                .iter()
+                .find(|n| n.id == orig.to_node)
+                .map(|n| n.x)
+                .unwrap_or(cx + 200.0);
+            profile.graph.nodes.push(DspNode {
+                id: fir_id.clone(),
+                label: "聲學校正 FIR".to_string(),
+                enabled: true,
+                x: (cx + dst_x) * 0.5,
+                y: cy,
+                kind: fir_kind,
+            });
+            profile.graph.edges[edge_idx] = DspEdge {
+                id: format!("e-cal-to-fir-{}", orig.id),
+                from_node: cid,
+                from_port: 0,
+                to_node: fir_id.clone(),
+                to_port: 0,
+                gain_db: 0.0,
+            };
+            profile.graph.edges.push(DspEdge {
+                id: format!("e-fir-to-next-{}", orig.id),
+                from_node: fir_id,
+                from_port: 0,
+                to_node: orig.to_node,
+                to_port: orig.to_port,
+                gain_db: orig.gain_db,
+            });
+            return;
+        }
+    }
+
+    // Fallback: splice directly before TruePeakLimiter or Output
+    let anchor = profile
+        .graph
+        .nodes
+        .iter()
+        .find(|n| matches!(n.kind, NodeKind::TruePeakLimiter { .. }))
+        .or_else(|| {
+            profile
+                .graph
+                .nodes
+                .iter()
+                .find(|n| matches!(n.kind, NodeKind::Output))
+        })
+        .map(|n| (n.id.clone(), n.x, n.y));
+    if let Some((aid, ax, ay)) = anchor {
+        if let Some(edge_idx) = profile.graph.edges.iter().position(|e| e.to_node == aid) {
+            let orig = profile.graph.edges[edge_idx].clone();
+            profile.graph.nodes.push(DspNode {
+                id: fir_id.clone(),
+                label: "聲學校正 FIR".to_string(),
+                enabled: true,
+                x: (ax - 120.0).max(80.0),
+                y: ay,
+                kind: fir_kind,
+            });
+            profile.graph.edges[edge_idx] = DspEdge {
+                id: format!("e-in-to-fir-{}", orig.id),
+                from_node: orig.from_node,
+                from_port: orig.from_port,
+                to_node: fir_id.clone(),
+                to_port: 0,
+                gain_db: orig.gain_db,
+            };
+            profile.graph.edges.push(DspEdge {
+                id: format!("e-fir-to-anchor-{}", orig.id),
+                from_node: fir_id,
+                from_port: 0,
+                to_node: aid,
+                to_port: orig.to_port,
+                gain_db: 0.0,
+            });
+        }
+    }
+}
+
+/// Build a clean, coloration-free measurement copy of `profile` so baseline and verification
+/// sweeps NEVER get distorted by NAM tube modeling, compressors, personal Tone EQ, manual preamp
+/// attenuation, or parallel dry/wet mixers.
+///
+/// - Baseline sweep (`include_calibration_eq_and_fir == false`): returns `None` (pure unity-gain
+///   digital ESS) unless `include_lt` is true and an enabled `LinkwitzTransform` node exists.
+/// - Verification sweep (`include_calibration_eq_and_fir == true`): preserves only Auto-Headroom
+///   Preamp (manual gain zeroed), enabled LinkwitzTransform, CalibrationEq, FirConvolver, and
+///   TruePeakLimiter while cleanly bypassing NAM / ToneEq / Compressor / ExternalPlugin.
+pub fn sanitize_profile_for_measurement(
+    profile: &Profile,
+    include_lt: bool,
+    include_calibration_eq_and_fir: bool,
+) -> Option<Profile> {
+    let has_enabled_lt = include_lt
+        && profile
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.enabled && matches!(n.kind, NodeKind::LinkwitzTransform { .. }));
+
+    if !include_calibration_eq_and_fir && !has_enabled_lt {
+        return None;
+    }
+
+    let mut clean = profile.clone();
+    clean.output_trim_db = 0.0;
+    for node in &mut clean.graph.nodes {
+        match &mut node.kind {
+            NodeKind::Preamp {
+                gain_db,
+                auto_headroom,
+                mono_sum,
+                balance,
+                polarity_l,
+                polarity_r,
+            } => {
+                *gain_db = 0.0;
+                *auto_headroom = true;
+                *mono_sum = false;
+                *balance = 0.0;
+                *polarity_l = false;
+                *polarity_r = false;
+                node.enabled = true;
+            }
+            NodeKind::LinkwitzTransform { .. } => {
+                if !include_lt {
+                    node.enabled = false;
+                }
+            }
+            NodeKind::CalibrationEq { .. } | NodeKind::FirConvolver { .. } => {
+                if !include_calibration_eq_and_fir {
+                    node.enabled = false;
+                }
+            }
+            NodeKind::ToneEq { .. }
+            | NodeKind::NamModel { .. }
+            | NodeKind::Compressor { .. }
+            | NodeKind::ExternalPlugin { .. } => {
+                node.enabled = false;
+            }
+            NodeKind::Splitter { gain_db } => {
+                *gain_db = 0.0;
+            }
+            NodeKind::Mixer {
+                wet_dry,
+                output_gain_db,
+            } => {
+                *wet_dry = Some(0.0);
+                *output_gain_db = 0.0;
+            }
+            _ => {}
+        }
+    }
+    Some(clean)
 }
 
 /// Complete verification comparison payload produced after applying AutoEQ and re-sweeping.
@@ -189,6 +471,21 @@ pub fn run_ess_capture(
     let points = req.num_points.clamp(1, 5);
     let mut point_frs = Vec::with_capacity(points);
     let mut primary_bundle = None;
+    let mut max_mic_peak_lin = 0.0_f64;
+    let mut mic_device_used = if req.use_simulated_room {
+        "DIY 密封箱模擬麥克風（離線）".to_string()
+    } else {
+        req.mic_device_name
+            .clone()
+            .unwrap_or_else(|| "系統預設麥克風".to_string())
+    };
+    let mut output_device_used = if req.use_simulated_room {
+        "DIY 密封箱模擬喇叭（離線）".to_string()
+    } else {
+        req.output_device_name
+            .clone()
+            .unwrap_or_else(|| "系統預設輸出".to_string())
+    };
 
     for pt in 0..points {
         let recorded = if req.use_simulated_room {
@@ -207,7 +504,7 @@ pub fn run_ess_capture(
             }
             rec
         } else {
-            capture_hardware_full_duplex(
+            let (rec, in_name, out_name) = capture_hardware_full_duplex(
                 req.mic_device_name.as_deref(),
                 req.mic_channel_index,
                 req.output_device_name.as_deref(),
@@ -215,8 +512,14 @@ pub fn run_ess_capture(
                 &play_l,
                 &play_r,
                 req.ess_config.sample_rate_hz,
-            )?
+            )?;
+            mic_device_used = in_name;
+            output_device_used = out_name;
+            rec
         };
+
+        let pt_peak = recorded.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        max_mic_peak_lin = max_mic_peak_lin.max(pt_peak);
 
         let bundle = deconvolve_ess(&recorded, &ess)?;
         let fr = analyze_impulse_response(&bundle.ir, req.fdw_cycles, mic_cal, 220)?;
@@ -232,6 +535,10 @@ pub fn run_ess_capture(
     let smoothed_fr = smooth_frequency_response(&raw_fr, smoothing);
     let csd = compute_csd_waterfall(&bundle.ir, 20, 150.0, 72)?;
     let thd = extract_harmonic_distortion(&bundle, &ess)?;
+    let mic_input_peak_dbfs = linear_to_db(max_mic_peak_lin);
+    let mic_input_clipped = mic_input_peak_dbfs >= -0.5;
+    let mic_input_too_quiet = mic_input_peak_dbfs < -48.0;
+    let (recommended_min_hz, recommended_max_hz) = detect_effective_bandwidth(&raw_fr);
 
     Ok(MeasurementCaptureResult {
         ir: bundle.ir,
@@ -243,6 +550,13 @@ pub fn run_ess_capture(
         mic_cal_applied: mic_cal.map(|c| c.name.clone()),
         simulated: req.use_simulated_room,
         clipped_output,
+        mic_input_peak_dbfs,
+        mic_input_clipped,
+        mic_input_too_quiet,
+        mic_device_used,
+        output_device_used,
+        recommended_min_hz,
+        recommended_max_hz,
     })
 }
 
@@ -268,14 +582,6 @@ pub fn apply_autoeq_and_verify(
             node.enabled = true;
             placed_eq = true;
         }
-        if let (Some(taps), NodeKind::FirConvolver { taps_l, taps_r, phase_mode, .. }) =
-            (&autoeq.fir_taps, &mut node.kind)
-        {
-            *taps_l = taps.clone();
-            *taps_r = taps.clone();
-            *phase_mode = autoeq_cfg.fir_phase_mode;
-            node.enabled = true;
-        }
     }
     if !placed_eq {
         // Fallback: place into ToneEq if profile lacked a CalibrationEq node
@@ -288,7 +594,36 @@ pub fn apply_autoeq_and_verify(
         }
     }
 
-    let after_capture = run_ess_capture(verify_req, Some(&updated), mic_cal, smoothing)?;
+    if let Some(taps) = &autoeq.fir_taps {
+        ensure_calibration_fir_node(&mut updated, taps, autoeq_cfg.fir_phase_mode);
+    } else if let Some(auto_fir) = updated.graph.nodes.iter_mut().find(|n| n.id == "cal-fir") {
+        // Disable previously auto-generated calibration FIR when user switched back to pure PEQ
+        auto_fir.enabled = false;
+    }
+
+    let verify_profile = sanitize_profile_for_measurement(&updated, true, true);
+    // Compensate the verification sweep's digital input level for Auto-Headroom attenuation
+    // (strictly capped at -1.5 dBFS so True-Peak Limiter & DAC never clip!) so verification
+    // loudness matches baseline playback instead of dropping into room noise!
+    let mut compensated_verify_req = verify_req.clone();
+    compensated_verify_req.num_points = 1;
+    if let Some(vp) = &verify_profile {
+        let fs = compensated_verify_req.ess_config.sample_rate_hz.max(44_100) as f64;
+        let headroom_db = vp
+            .graph
+            .compute_auto_headroom_db(fs, vp.guardrails.auto_headroom_margin_db);
+        if headroom_db < -0.5 {
+            compensated_verify_req.ess_config.level_dbfs =
+                (compensated_verify_req.ess_config.level_dbfs - headroom_db).clamp(-36.0, -1.5);
+        }
+    }
+
+    let after_capture = run_ess_capture(
+        &compensated_verify_req,
+        verify_profile.as_ref(),
+        mic_cal,
+        smoothing,
+    )?;
 
     let rmse_before_db = aligned_rmse(
         &before_capture.smoothed_fr,
@@ -305,10 +640,7 @@ pub fn apply_autoeq_and_verify(
 
     updated.calibration_summary = Some(pcdsp_core::model::CalibrationSummary {
         measured_at: current_utc_date_iso(),
-        mic_name: verify_req
-            .mic_device_name
-            .clone()
-            .unwrap_or_else(|| "Dayton EMM-6 / Simulated".to_string()),
+        mic_name: after_capture.mic_device_used.clone(),
         mic_cal_file: mic_cal.map(|c| c.name.clone()),
         rmse_before_db,
         rmse_after_db,
@@ -366,7 +698,7 @@ pub fn run_dual_fft_snapshot(
         let room = SimulatedSpeakerRoom::diy_coaxial_nearfield(fs);
         room.process_mono(&play_l)
     } else {
-        capture_hardware_full_duplex(
+        let (rec, _, _) = capture_hardware_full_duplex(
             mic_device_name,
             mic_channel_index,
             output_device_name,
@@ -374,7 +706,8 @@ pub fn run_dual_fft_snapshot(
             &play_l,
             &play_r,
             sample_rate_hz,
-        )?
+        )?;
+        rec
     };
 
     // Align bulk propagation + interface latency via FFT cross-correlation before Welch Dual-FFT
@@ -419,7 +752,583 @@ fn aligned_rmse(
     if n > 0 { (sq / n as f64).sqrt() } else { 0.0 }
 }
 
+/// Resolve a measurement input device, preferring non-virtual physical microphones when unspecified
+/// and falling back across `host.devices()` for cross-platform CoreAudio/WASAPI consistency.
+fn resolve_input_device(mic_device_name: Option<&str>) -> Result<(cpal::Device, String), AudioError> {
+    let host = cpal::default_host();
+    let dev = match mic_device_name {
+        Some(name) if !name.is_empty() => host
+            .input_devices()
+            .ok()
+            .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name)))
+            .or_else(|| {
+                host.devices().ok().and_then(|mut it| {
+                    it.find(|d| {
+                        d.name().ok().as_deref() == Some(name)
+                            && d.default_input_config().is_ok()
+                    })
+                })
+            })
+            .ok_or_else(|| AudioError::Device(format!("找不到指定的量測麥克風：{name}")))?,
+        _ => {
+            let def = host.default_input_device();
+            let def_is_virtual = def
+                .as_ref()
+                .and_then(|d| d.name().ok())
+                .map(|n| is_likely_virtual_device(&n))
+                .unwrap_or(false);
+            if def_is_virtual {
+                host.input_devices()
+                    .ok()
+                    .and_then(|mut it| {
+                        it.find(|d| {
+                            d.name()
+                                .ok()
+                                .map(|n| !is_likely_virtual_device(&n))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .or(def)
+                    .ok_or_else(|| AudioError::Device("找不到可用的實體麥克風輸入".to_string()))?
+            } else {
+                def.ok_or_else(|| AudioError::Device("找不到系統預設麥克風輸入".to_string()))?
+            }
+        }
+    };
+    let name = dev
+        .name()
+        .unwrap_or_else(|_| "Unknown Input".to_string());
+    Ok((dev, name))
+}
+
+/// Resolve a measurement output device, automatically skipping virtual loopback sinks when unspecified
+/// and falling back across `host.devices()` (critical for macOS built-in speakers).
+fn resolve_output_device(output_device_name: Option<&str>) -> Result<(cpal::Device, String), AudioError> {
+    let host = cpal::default_host();
+    let dev = match output_device_name {
+        Some(name) if !name.is_empty() => host
+            .output_devices()
+            .ok()
+            .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name)))
+            .or_else(|| {
+                host.devices().ok().and_then(|mut it| {
+                    it.find(|d| {
+                        d.name().ok().as_deref() == Some(name)
+                            && d.default_output_config().is_ok()
+                    })
+                })
+            })
+            .ok_or_else(|| AudioError::Device(format!("找不到指定的測試輸出裝置：{name}")))?,
+        _ => {
+            let def = host.default_output_device();
+            let def_is_virtual = def
+                .as_ref()
+                .and_then(|d| d.name().ok())
+                .map(|n| is_likely_virtual_device(&n))
+                .unwrap_or(false);
+            if def_is_virtual {
+                host.output_devices()
+                    .ok()
+                    .and_then(|mut it| {
+                        it.find(|d| {
+                            d.name()
+                                .ok()
+                                .map(|n| !is_likely_virtual_device(&n))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .or_else(|| {
+                        host.devices().ok().and_then(|mut it| {
+                            it.find(|d| {
+                                d.default_output_config().is_ok()
+                                    && d.name()
+                                        .ok()
+                                        .map(|n| !is_likely_virtual_device(&n))
+                                        .unwrap_or(false)
+                            })
+                        })
+                    })
+                    .or(def)
+                    .ok_or_else(|| AudioError::Device("找不到可用的實體音訊輸出裝置".to_string()))?
+            } else {
+                def.ok_or_else(|| AudioError::Device("找不到系統預設音訊輸出".to_string()))?
+            }
+        }
+    };
+    let name = dev
+        .name()
+        .unwrap_or_else(|_| "Unknown Output".to_string());
+    Ok((dev, name))
+}
+
+/// Play a short, soft-ramped pink noise test burst directly to a chosen output device so users can
+/// confirm speaker output, channel routing, and safe listening volume before running an ESS sweep.
+pub fn play_speaker_test_burst(
+    output_device_name: Option<&str>,
+    output_channel_start: usize,
+    channel: GeneratorChannel,
+    level_dbfs: f64,
+    duration_s: f64,
+) -> Result<String, AudioError> {
+    let (out_dev, out_name) = resolve_output_device(output_device_name)?;
+    let out_cfg = out_dev
+        .default_output_config()
+        .map_err(|e| AudioError::Measurement(format!("無法取得輸出裝置規格：{e}")))?;
+
+    let out_sr = out_cfg.sample_rate().0;
+    let fs = out_sr.max(8000) as f64;
+    let out_ch = out_cfg.channels() as usize;
+    let out_start = output_channel_start.min(out_ch.saturating_sub(1));
+    let has_stereo_pair = out_start + 1 < out_ch;
+
+    let dur = duration_s.clamp(0.4, 3.0);
+    let total_frames = (dur * fs).round() as usize;
+    let mut gen = SignalGenerator::new(fs);
+    gen.set_config(GeneratorConfig {
+        mode: GeneratorMode::PinkNoise,
+        channel,
+        level_dbfs: level_dbfs.clamp(-42.0, -6.0),
+        safety_ceiling_dbfs: -6.0,
+        ..Default::default()
+    });
+    let mut play_l = vec![0.0_f64; total_frames];
+    let mut play_r = vec![0.0_f64; total_frames];
+    gen.generate_block(&mut play_l, &mut play_r);
+
+    // Smooth 40 ms fade-in / fade-out envelope so speaker test burst is always click-free
+    let fade = ((0.040 * fs) as usize).min(total_frames / 4).max(1);
+    for i in 0..fade {
+        let w = 0.5 * (1.0 - (std::f64::consts::PI * i as f64 / fade as f64).cos());
+        play_l[i] *= w;
+        play_r[i] *= w;
+        play_l[total_frames - 1 - i] *= w;
+        play_r[total_frames - 1 - i] *= w;
+    }
+
+    let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let err_cb_slot = Arc::clone(&err_slot);
+    let mut play_pos = 0usize;
+    let out_stream_cfg: StreamConfig = out_cfg.clone().into();
+    let out_err_cb = move |err: cpal::StreamError| {
+        if let Ok(mut guard) = err_cb_slot.lock() {
+            if guard.is_none() {
+                *guard = Some(err.to_string());
+            }
+        }
+    };
+
+    let out_stream = match out_cfg.sample_format() {
+        SampleFormat::F32 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [f32], _| {
+                data.fill(0.0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l.len() {
+                        if has_stereo_pair {
+                            frame[out_start] = play_l[play_pos] as f32;
+                            frame[out_start + 1] = play_r[play_pos] as f32;
+                        } else if out_start < frame.len() {
+                            frame[out_start] = (0.5 * (play_l[play_pos] + play_r[play_pos])) as f32;
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            out_err_cb,
+            None,
+        ),
+        SampleFormat::I16 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [i16], _| {
+                data.fill(0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l.len() {
+                        let to_i16 = |v: f64| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        if has_stereo_pair {
+                            frame[out_start] = to_i16(play_l[play_pos]);
+                            frame[out_start + 1] = to_i16(play_r[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_i16(0.5 * (play_l[play_pos] + play_r[play_pos]));
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            out_err_cb,
+            None,
+        ),
+        SampleFormat::I32 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [i32], _| {
+                data.fill(0);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l.len() {
+                        let to_i32 = |v: f64| (v.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                        if has_stereo_pair {
+                            frame[out_start] = to_i32(play_l[play_pos]);
+                            frame[out_start + 1] = to_i32(play_r[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_i32(0.5 * (play_l[play_pos] + play_r[play_pos]));
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            out_err_cb,
+            None,
+        ),
+        SampleFormat::U16 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [u16], _| {
+                data.fill(32768);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l.len() {
+                        let to_u16 = |v: f64| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16;
+                        if has_stereo_pair {
+                            frame[out_start] = to_u16(play_l[play_pos]);
+                            frame[out_start + 1] = to_u16(play_r[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_u16(0.5 * (play_l[play_pos] + play_r[play_pos]));
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            out_err_cb,
+            None,
+        ),
+        _ => {
+            return Err(AudioError::Measurement(
+                "輸出裝置取樣格式不支援（需 f32 / i16 / i32 / u16）".to_string(),
+            ));
+        }
+    }
+    .map_err(|e| AudioError::Measurement(format!("建立喇叭試音串流失敗：{e}")))?;
+
+    out_stream
+        .play()
+        .map_err(|e| AudioError::Measurement(format!("啟動喇叭試音失敗：{e}")))?;
+    thread::sleep(Duration::from_millis((dur * 1000.0).ceil() as u64 + 120));
+    drop(out_stream);
+
+    if let Ok(guard) = err_slot.lock() {
+        if let Some(err) = guard.as_ref() {
+            return Err(AudioError::Measurement(format!(
+                "喇叭試音串流發生錯誤（{out_name}）：{err}"
+            )));
+        }
+    }
+    Ok(out_name)
+}
+
+/// Live measurement microphone monitor telemetry snapshot (zero audio-thread blocking).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicMonitorSnapshot {
+    pub active: bool,
+    pub device_name: String,
+    pub channel_index: usize,
+    pub max_channels: usize,
+    pub sample_rate_hz: u32,
+    pub peak_dbfs: f64,
+    pub rms_dbfs: f64,
+    pub clipping: bool,
+    pub signal_present: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for MicMonitorSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            device_name: String::new(),
+            channel_index: 0,
+            max_channels: 0,
+            sample_rate_hz: 48_000,
+            peak_dbfs: -120.0,
+            rms_dbfs: -120.0,
+            clipping: false,
+            signal_present: false,
+            last_error: None,
+        }
+    }
+}
+
+struct ActiveMicMonitor {
+    stop_flag: Arc<AtomicBool>,
+    host_thread: Option<JoinHandle<()>>,
+    device_name_req: Option<String>,
+    channel_index_req: usize,
+}
+
+/// Lock-free input-only microphone level monitor for the Acoustic Calibration page so users can
+/// immediately verify which microphone input & channel is receiving live signal (and 48V phantom
+/// power) before running an ESS sweep.
+pub struct LiveMicMonitor {
+    active: Option<ActiveMicMonitor>,
+    peak_bits: Arc<AtomicU32>,
+    rms_bits: Arc<AtomicU32>,
+    meta: Arc<Mutex<MicMonitorSnapshot>>,
+}
+
+impl LiveMicMonitor {
+    pub fn new() -> Self {
+        Self {
+            active: None,
+            peak_bits: Arc::new(AtomicU32::new((-120.0_f32).to_bits())),
+            rms_bits: Arc::new(AtomicU32::new((-120.0_f32).to_bits())),
+            meta: Arc::new(Mutex::new(MicMonitorSnapshot::default())),
+        }
+    }
+
+    pub fn active_request(&self) -> Option<(Option<String>, usize)> {
+        self.active
+            .as_ref()
+            .map(|a| (a.device_name_req.clone(), a.channel_index_req))
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut act) = self.active.take() {
+            act.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(jh) = act.host_thread.take() {
+                let _ = jh.join();
+            }
+        }
+        self.peak_bits
+            .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        self.rms_bits
+            .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        if let Ok(mut m) = self.meta.lock() {
+            m.active = false;
+            m.peak_dbfs = -120.0;
+            m.rms_dbfs = -120.0;
+            m.clipping = false;
+            m.signal_present = false;
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        mic_device_name: Option<String>,
+        mic_channel_index: usize,
+    ) -> Result<MicMonitorSnapshot, AudioError> {
+        self.stop();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<MicMonitorSnapshot, AudioError>>(1);
+        let req_name_clone = mic_device_name.clone();
+        let stop_clone = Arc::clone(&stop_flag);
+        let peak_bits = Arc::clone(&self.peak_bits);
+        let rms_bits = Arc::clone(&self.rms_bits);
+        let meta_clone = Arc::clone(&self.meta);
+
+        let jh = thread::spawn(move || {
+            let init = (|| -> Result<(cpal::Stream, MicMonitorSnapshot), AudioError> {
+                let (in_dev, in_name) = resolve_input_device(req_name_clone.as_deref())?;
+                let in_cfg = in_dev
+                    .default_input_config()
+                    .map_err(|e| AudioError::Measurement(format!("無法取得麥克風規格：{e}")))?;
+                let in_sr = in_cfg.sample_rate().0;
+                let in_ch = in_cfg.channels() as usize;
+                let mic_idx = mic_channel_index.min(in_ch.saturating_sub(1));
+                let stream_cfg: StreamConfig = in_cfg.clone().into();
+
+                let p_bits = Arc::clone(&peak_bits);
+                let r_bits = Arc::clone(&rms_bits);
+                let meta_err = Arc::clone(&meta_clone);
+                let err_cb = move |err: cpal::StreamError| {
+                    if let Ok(mut m) = meta_err.lock() {
+                        m.last_error = Some(err.to_string());
+                    }
+                };
+
+                let stream = match in_cfg.sample_format() {
+                    SampleFormat::F32 => in_dev.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[f32], _| {
+                            let mut pk = 0.0_f64;
+                            let mut sq = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for frame in data.chunks(in_ch.max(1)) {
+                                let s = frame.get(mic_idx).copied().unwrap_or(0.0) as f64;
+                                pk = pk.max(s.abs());
+                                sq += s * s;
+                                cnt += 1;
+                            }
+                            let rms = if cnt > 0 { (sq / cnt as f64).sqrt() } else { 0.0 };
+                            let pk_db = linear_to_db(pk).clamp(-120.0, 6.0) as f32;
+                            let rms_db = linear_to_db(rms).clamp(-120.0, 6.0) as f32;
+                            p_bits.store(pk_db.to_bits(), Ordering::Relaxed);
+                            r_bits.store(rms_db.to_bits(), Ordering::Relaxed);
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    SampleFormat::I16 => in_dev.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[i16], _| {
+                            let inv = 1.0 / 32768.0_f64;
+                            let mut pk = 0.0_f64;
+                            let mut sq = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for frame in data.chunks(in_ch.max(1)) {
+                                let s = frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv;
+                                pk = pk.max(s.abs());
+                                sq += s * s;
+                                cnt += 1;
+                            }
+                            let rms = if cnt > 0 { (sq / cnt as f64).sqrt() } else { 0.0 };
+                            let pk_db = linear_to_db(pk).clamp(-120.0, 6.0) as f32;
+                            let rms_db = linear_to_db(rms).clamp(-120.0, 6.0) as f32;
+                            p_bits.store(pk_db.to_bits(), Ordering::Relaxed);
+                            r_bits.store(rms_db.to_bits(), Ordering::Relaxed);
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    SampleFormat::I32 => in_dev.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[i32], _| {
+                            let inv = 1.0 / 2_147_483_648.0_f64;
+                            let mut pk = 0.0_f64;
+                            let mut sq = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for frame in data.chunks(in_ch.max(1)) {
+                                let s = frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv;
+                                pk = pk.max(s.abs());
+                                sq += s * s;
+                                cnt += 1;
+                            }
+                            let rms = if cnt > 0 { (sq / cnt as f64).sqrt() } else { 0.0 };
+                            let pk_db = linear_to_db(pk).clamp(-120.0, 6.0) as f32;
+                            let rms_db = linear_to_db(rms).clamp(-120.0, 6.0) as f32;
+                            p_bits.store(pk_db.to_bits(), Ordering::Relaxed);
+                            r_bits.store(rms_db.to_bits(), Ordering::Relaxed);
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    SampleFormat::U16 => in_dev.build_input_stream(
+                        &stream_cfg,
+                        move |data: &[u16], _| {
+                            let mut pk = 0.0_f64;
+                            let mut sq = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for frame in data.chunks(in_ch.max(1)) {
+                                let raw = frame.get(mic_idx).copied().unwrap_or(32768) as f64;
+                                let s = (raw - 32768.0) / 32768.0;
+                                pk = pk.max(s.abs());
+                                sq += s * s;
+                                cnt += 1;
+                            }
+                            let rms = if cnt > 0 { (sq / cnt as f64).sqrt() } else { 0.0 };
+                            let pk_db = linear_to_db(pk).clamp(-120.0, 6.0) as f32;
+                            let rms_db = linear_to_db(rms).clamp(-120.0, 6.0) as f32;
+                            p_bits.store(pk_db.to_bits(), Ordering::Relaxed);
+                            r_bits.store(rms_db.to_bits(), Ordering::Relaxed);
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    _ => {
+                        return Err(AudioError::Measurement(
+                            "麥克風取樣格式不支援（需 f32 / i16 / i32 / u16）".to_string(),
+                        ));
+                    }
+                }
+                .map_err(|e| AudioError::Measurement(format!("開啟即時麥克風監看失敗：{e}")))?;
+
+                stream
+                    .play()
+                    .map_err(|e| AudioError::Measurement(format!("啟動即時麥克風監看失敗：{e}")))?;
+
+                let snap = MicMonitorSnapshot {
+                    active: true,
+                    device_name: in_name,
+                    channel_index: mic_idx,
+                    max_channels: in_ch,
+                    sample_rate_hz: in_sr,
+                    peak_dbfs: -120.0,
+                    rms_dbfs: -120.0,
+                    clipping: false,
+                    signal_present: false,
+                    last_error: None,
+                };
+                Ok((stream, snap))
+            })();
+
+            match init {
+                Ok((stream, snap)) => {
+                    if let Ok(mut m) = meta_clone.lock() {
+                        *m = snap.clone();
+                    }
+                    let _ = ready_tx.send(Ok(snap));
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    drop(stream);
+                }
+                Err(e) => {
+                    if let Ok(mut m) = meta_clone.lock() {
+                        m.active = false;
+                        m.last_error = Some(e.to_string());
+                    }
+                    let _ = ready_tx.send(Err(e));
+                }
+            }
+        });
+
+        match ready_rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(Ok(snap)) => {
+                self.active = Some(ActiveMicMonitor {
+                    stop_flag,
+                    host_thread: Some(jh),
+                    device_name_req: mic_device_name,
+                    channel_index_req: mic_channel_index,
+                });
+                Ok(snap)
+            }
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = jh.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = jh.join();
+                Err(AudioError::Measurement("開啟麥克風即時監看逾時".to_string()))
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> MicMonitorSnapshot {
+        let mut snap = self.meta.lock().map(|m| m.clone()).unwrap_or_default();
+        if snap.active {
+            let pk = f32::from_bits(self.peak_bits.load(Ordering::Relaxed)) as f64;
+            let rms = f32::from_bits(self.rms_bits.load(Ordering::Relaxed)) as f64;
+            snap.peak_dbfs = pk;
+            snap.rms_dbfs = rms;
+            snap.clipping = pk >= -0.5;
+            snap.signal_present = pk > -72.0;
+        }
+        snap
+    }
+}
+
+impl Default for LiveMicMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LiveMicMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Synchronized hardware full-duplex playback + microphone capture via `cpal`.
+/// Returns `(recorded_samples, actual_input_device_name, actual_output_device_name)`.
 fn capture_hardware_full_duplex(
     mic_device_name: Option<&str>,
     mic_channel_index: usize,
@@ -428,37 +1337,16 @@ fn capture_hardware_full_duplex(
     play_l: &[f64],
     play_r: &[f64],
     expected_sr: u32,
-) -> Result<Vec<f64>, AudioError> {
-    let host = cpal::default_host();
-
-    let in_dev = match mic_device_name {
-        Some(name) if !name.is_empty() => host
-            .input_devices()
-            .map_err(|e| AudioError::Device(e.to_string()))?
-            .find(|d| d.name().ok().as_deref() == Some(name))
-            .ok_or_else(|| AudioError::Device(format!("找不到量測麥克風：{name}")))?,
-        _ => host
-            .default_input_device()
-            .ok_or_else(|| AudioError::Device("找不到系統預設麥克風輸入".to_string()))?,
-    };
-
-    let out_dev = match output_device_name {
-        Some(name) if !name.is_empty() => host
-            .output_devices()
-            .map_err(|e| AudioError::Device(e.to_string()))?
-            .find(|d| d.name().ok().as_deref() == Some(name))
-            .ok_or_else(|| AudioError::Device(format!("找不到輸出裝置：{name}")))?,
-        _ => host
-            .default_output_device()
-            .ok_or_else(|| AudioError::Device("找不到系統預設音訊輸出".to_string()))?,
-    };
+) -> Result<(Vec<f64>, String, String), AudioError> {
+    let (in_dev, in_name) = resolve_input_device(mic_device_name)?;
+    let (out_dev, out_name) = resolve_output_device(output_device_name)?;
 
     let in_cfg = in_dev
         .default_input_config()
-        .map_err(|e| AudioError::Measurement(format!("無法取得麥克風規格：{e}")))?;
+        .map_err(|e| AudioError::Measurement(format!("無法取得麥克風規格（{in_name}）：{e}")))?;
     let out_cfg = out_dev
         .default_output_config()
-        .map_err(|e| AudioError::Measurement(format!("無法取得輸出裝置規格：{e}")))?;
+        .map_err(|e| AudioError::Measurement(format!("無法取得輸出裝置規格（{out_name}）：{e}")))?;
 
     let in_sr = in_cfg.sample_rate().0;
     let out_sr = out_cfg.sample_rate().0;
@@ -475,6 +1363,24 @@ fn capture_hardware_full_duplex(
     let tail_margin = ((0.8 * in_sr as f64).ceil() as usize).max(24_576);
     let expected_in_frames = ((duration_s * in_sr as f64).ceil() as usize) + tail_margin;
 
+    let stream_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let in_err_slot = Arc::clone(&stream_err);
+    let out_err_slot = Arc::clone(&stream_err);
+    let in_err_cb = move |err: cpal::StreamError| {
+        if let Ok(mut g) = in_err_slot.lock() {
+            if g.is_none() {
+                *g = Some(format!("錄音串流錯誤：{err}"));
+            }
+        }
+    };
+    let out_err_cb = move |err: cpal::StreamError| {
+        if let Ok(mut g) = out_err_slot.lock() {
+            if g.is_none() {
+                *g = Some(format!("播放串流錯誤：{err}"));
+            }
+        }
+    };
+
     // Lock-free SPSC ring buffer so the real-time cpal capture callback NEVER locks a Mutex or allocates!
     let rb = HeapRb::<f64>::new(expected_in_frames + 16_384);
     let (mut rec_prod, mut rec_cons) = rb.split();
@@ -488,7 +1394,7 @@ fn capture_hardware_full_duplex(
                     let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0.0) as f64);
                 }
             },
-            |_| {},
+            in_err_cb,
             None,
         ),
         SampleFormat::I16 => in_dev.build_input_stream(
@@ -499,7 +1405,7 @@ fn capture_hardware_full_duplex(
                     let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
                 }
             },
-            |_| {},
+            in_err_cb,
             None,
         ),
         SampleFormat::I32 => in_dev.build_input_stream(
@@ -510,16 +1416,27 @@ fn capture_hardware_full_duplex(
                     let _ = rec_prod.try_push(frame.get(mic_idx).copied().unwrap_or(0) as f64 * inv);
                 }
             },
-            |_| {},
+            in_err_cb,
+            None,
+        ),
+        SampleFormat::U16 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[u16], _| {
+                for frame in data.chunks(in_ch.max(1)) {
+                    let raw = frame.get(mic_idx).copied().unwrap_or(32768) as f64;
+                    let _ = rec_prod.try_push((raw - 32768.0) / 32768.0);
+                }
+            },
+            in_err_cb,
             None,
         ),
         _ => {
             return Err(AudioError::Measurement(
-                "輸入裝置取樣格式不支援（需 f32 / i16 / i32）".to_string(),
+                "輸入裝置取樣格式不支援（需 f32 / i16 / i32 / u16）".to_string(),
             ));
         }
     }
-    .map_err(|e| AudioError::Measurement(format!("建立量測錄音串流失敗：{e}")))?;
+    .map_err(|e| AudioError::Measurement(format!("建立量測錄音串流失敗（{in_name}）：{e}")))?;
 
     let mut play_pos = 0usize;
     let out_stream_cfg: StreamConfig = out_cfg.clone().into();
@@ -542,7 +1459,7 @@ fn capture_hardware_full_duplex(
                     }
                 }
             },
-            |_| {},
+            out_err_cb,
             None,
         ),
         SampleFormat::I16 => out_dev.build_output_stream(
@@ -562,7 +1479,7 @@ fn capture_hardware_full_duplex(
                     }
                 }
             },
-            |_| {},
+            out_err_cb,
             None,
         ),
         SampleFormat::I32 => out_dev.build_output_stream(
@@ -582,23 +1499,43 @@ fn capture_hardware_full_duplex(
                     }
                 }
             },
-            |_| {},
+            out_err_cb,
+            None,
+        ),
+        SampleFormat::U16 => out_dev.build_output_stream(
+            &out_stream_cfg,
+            move |data: &mut [u16], _| {
+                data.fill(32768);
+                for frame in data.chunks_mut(out_ch.max(1)) {
+                    if play_pos < play_l_hw.len() {
+                        let to_u16 = |v: f64| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16;
+                        if has_stereo_pair {
+                            frame[out_start] = to_u16(play_l_hw[play_pos]);
+                            frame[out_start + 1] = to_u16(play_r_hw[play_pos]);
+                        } else if out_start < frame.len() {
+                            frame[out_start] = to_u16(0.5 * (play_l_hw[play_pos] + play_r_hw[play_pos]));
+                        }
+                        play_pos += 1;
+                    }
+                }
+            },
+            out_err_cb,
             None,
         ),
         _ => {
             return Err(AudioError::Measurement(
-                "量測輸出裝置格式不支援（需 f32 / i16 / i32）".to_string(),
+                "量測輸出裝置格式不支援（需 f32 / i16 / i32 / u16）".to_string(),
             ));
         }
     }
-    .map_err(|e| AudioError::Measurement(format!("建立量測播放串流失敗：{e}")))?;
+    .map_err(|e| AudioError::Measurement(format!("建立量測播放串流失敗（{out_name}）：{e}")))?;
 
     in_stream
         .play()
-        .map_err(|e| AudioError::Measurement(format!("啟動麥克風錄音失敗：{e}")))?;
+        .map_err(|e| AudioError::Measurement(format!("啟動麥克風錄音失敗（{in_name}）：{e}")))?;
     out_stream
         .play()
-        .map_err(|e| AudioError::Measurement(format!("啟動掃頻播放失敗：{e}")))?;
+        .map_err(|e| AudioError::Measurement(format!("啟動掃頻播放失敗（{out_name}）：{e}")))?;
 
     let wait_ms = (duration_s * 1000.0).ceil() as u64 + 300;
     thread::sleep(Duration::from_millis(wait_ms));
@@ -606,16 +1543,31 @@ fn capture_hardware_full_duplex(
     drop(out_stream);
     drop(in_stream);
 
+    if let Ok(g) = stream_err.lock() {
+        if let Some(err) = g.as_ref() {
+            return Err(AudioError::Measurement(format!(
+                "硬體全雙工量測串流異常（輸出：{out_name} / 麥克風：{in_name}）：{err}"
+            )));
+        }
+    }
+
     let mut raw_rec = Vec::with_capacity(expected_in_frames);
     while let Some(s) = rec_cons.try_pop() {
         raw_rec.push(s);
+    }
+
+    if raw_rec.len() < (in_sr as usize / 10).max(1024) {
+        return Err(AudioError::Measurement(format!(
+            "麥克風「{in_name}」未回傳任何錄音樣本（僅收到 {} samples）；請確認系統麥克風權限已開啟且未被其他軟體獨佔。",
+            raw_rec.len()
+        )));
     }
 
     let mut out = resample_linear(&raw_rec, in_sr, expected_sr);
     if out.len() < expected_frames {
         out.resize(expected_frames, 0.0);
     }
-    Ok(out)
+    Ok((out, in_name, out_name))
 }
 
 /// Which leg of an A/B electrical loopback comparison is being captured.
@@ -775,7 +1727,7 @@ pub fn run_electrical_loopback_capture(
                 .collect();
             simulate_electrical_chain(&mono, fs, role == LoopbackCaptureRole::Dut)
         } else {
-            capture_hardware_full_duplex(
+            let (rec, _, _) = capture_hardware_full_duplex(
                 req.input_device_name.as_deref(),
                 req.input_channel_index,
                 req.output_device_name.as_deref(),
@@ -783,7 +1735,8 @@ pub fn run_electrical_loopback_capture(
                 &play_l,
                 &play_r,
                 sr,
-            )?
+            )?;
+            rec
         };
 
         let peak_lin = recorded.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -860,7 +1813,7 @@ pub fn run_electrical_loopback_capture(
             .collect();
         simulate_electrical_chain(&mono, fs, role == LoopbackCaptureRole::Dut)
     } else {
-        capture_hardware_full_duplex(
+        let (rec, _, _) = capture_hardware_full_duplex(
             req.input_device_name.as_deref(),
             req.input_channel_index,
             req.output_device_name.as_deref(),
@@ -868,7 +1821,8 @@ pub fn run_electrical_loopback_capture(
             &play_l,
             &play_r,
             sr,
-        )?
+        )?;
+        rec
     };
 
     let peak_lin = recorded
@@ -1226,5 +2180,128 @@ mod tests {
         assert!(!tf.freqs_hz.is_empty());
         let avg_coh: f64 = tf.coherence.iter().sum::<f64>() / tf.coherence.len() as f64;
         assert!(avg_coh > 0.6, "expected strong coherence in clean room sim, got {avg_coh:.3}");
+    }
+
+    #[test]
+    fn sanitize_profile_bypasses_nam_preamp_and_mixer_during_calibration() {
+        let mut daily = Profile::factory_user_daily_monitor();
+        // Enable NAM, negative preamp gain, and mixer gain just like a real user listening preset
+        for n in &mut daily.graph.nodes {
+            match &mut n.kind {
+                NodeKind::Preamp { gain_db, .. } => *gain_db = -8.0,
+                NodeKind::NamModel { .. } => n.enabled = true,
+                NodeKind::Mixer {
+                    wet_dry,
+                    output_gain_db,
+                } => {
+                    *wet_dry = Some(0.3);
+                    *output_gain_db = 4.0;
+                }
+                _ => {}
+            }
+        }
+
+        // Baseline without enabled LT returns None (pure flat digital sweep)
+        assert!(
+            sanitize_profile_for_measurement(&daily, true, false).is_none(),
+            "baseline sweep with no enabled LT should run pure digital ESS without NAM/Preamp"
+        );
+
+        // Verification sweep preserves CalibrationEq while bypassing NAM & zeroing Preamp/Mixer
+        let clean = sanitize_profile_for_measurement(&daily, true, true)
+            .expect("verification profile should be produced");
+        for n in &clean.graph.nodes {
+            match &n.kind {
+                NodeKind::NamModel { .. }
+                | NodeKind::ToneEq { .. }
+                | NodeKind::Compressor { .. } => assert!(!n.enabled),
+                NodeKind::Preamp { gain_db, .. } => assert!(gain_db.abs() < 1e-9),
+                NodeKind::Mixer {
+                    wet_dry,
+                    output_gain_db,
+                } => {
+                    assert_eq!(*wet_dry, Some(0.0));
+                    assert!(output_gain_db.abs() < 1e-9);
+                }
+                _ => {}
+            }
+        }
+
+        // Verify hyphenated EVO 4 Loop-back names are recognized as virtual loopback devices
+        assert!(is_likely_virtual_device("Loop-back 1 (L) (2- Audient EVO4)"));
+        assert!(is_likely_virtual_device("Loop-back 1/2 (2- Audient EVO4)"));
+        assert!(!is_likely_virtual_device("Mic | Line 1/2 (2- Audient EVO4)"));
+        assert!(!is_likely_virtual_device("Main Output 1/2 (2- Audient EVO4)"));
+    }
+
+    #[test]
+    fn fir_autoeq_auto_inserts_valid_convolver_node_and_multipoint_aggregates_cleanly() {
+        // Daily monitor preset initially has NO FirConvolver node
+        let daily = Profile::factory_user_daily_monitor();
+        assert!(
+            !daily
+                .graph
+                .nodes
+                .iter()
+                .any(|n| matches!(n.kind, NodeKind::FirConvolver { .. }))
+        );
+
+        let req = SweepCaptureRequest {
+            mic_device_name: None,
+            mic_channel_index: 0,
+            output_device_name: None,
+            output_channel_start: 0,
+            sweep_channel: GeneratorChannel::Stereo,
+            ess_config: EssConfig {
+                sample_rate_hz: 48_000,
+                start_hz: 25.0,
+                end_hz: 18_000.0,
+                duration_s: 1.5,
+                level_dbfs: -12.0,
+                include_timing_chirp: false,
+            },
+            fdw_cycles: Some(15.0),
+            num_points: 1,
+            use_simulated_room: true,
+        };
+
+        let p1 = run_ess_capture(&req, None, None, SmoothingMode::Psychoacoustic).unwrap();
+        let p2 = run_ess_capture(&req, None, None, SmoothingMode::Psychoacoustic).unwrap();
+        let avg = aggregate_measurement_captures(&[p1, p2], SmoothingMode::Psychoacoustic).unwrap();
+        assert_eq!(avg.points_averaged, 2);
+        assert!(avg.recommended_min_hz >= 30.0 && avg.recommended_max_hz <= 16_000.0);
+
+        let autoeq_cfg = AutoEqConfig {
+            sample_rate_hz: 48_000.0,
+            max_bands: 10,
+            min_freq_hz: 60.0,
+            max_freq_hz: 15_000.0,
+            target_curve: pcdsp_core::model::TargetCurve::Flat,
+            generate_fir: true,
+            fir_taps: 1024,
+            ..Default::default()
+        };
+        let verified = apply_autoeq_and_verify(
+            &daily,
+            &avg,
+            &autoeq_cfg,
+            &req,
+            None,
+            SmoothingMode::Psychoacoustic,
+        )
+        .unwrap();
+
+        // Auto-inserted FIR node must exist, be enabled, and keep DAG strictly valid!
+        assert!(verified.updated_profile.graph.validate_and_toposort().is_ok());
+        assert!(
+            verified
+                .updated_profile
+                .graph
+                .nodes
+                .iter()
+                .any(|n| n.id == "cal-fir" && n.enabled && matches!(n.kind, NodeKind::FirConvolver { .. })),
+            "expected auto-inserted enabled cal-fir node"
+        );
+        assert!(!verified.after_capture.clipped_output);
     }
 }
